@@ -873,6 +873,8 @@ credentials.
 
 Reports nonempty `--trusted-host HOST` and `--trusted-host=HOST` options in
 requirements files, and `trusted-host` entries in pip configuration sections.
+Configuration keys are lowercased, underscores become hyphens and a leading
+`--` is removed, so `trusted_host` and `--trusted-host` are also recognized.
 These options let pip accept a package host without valid HTTPS certificate
 verification, allowing an attacker on the network path to replace packages.
 Remove the option, use HTTPS, and configure `cert` for a private certificate

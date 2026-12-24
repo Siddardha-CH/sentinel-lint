@@ -270,6 +270,37 @@ test('pip configuration requires a section and respects multiline values', async
   assert.deepEqual(byRule(result, PIP_RULE).map(({ line, column }) => [line, column]), [[5, 1]]);
 });
 
+for (const key of ['trusted-host', 'trusted_host', '--trusted-host', 'TRUSTED_HOST', '--TRUSTED_HOST']) {
+  test(`pip configuration normalizes ${key}`, async (t) => {
+    const result = await scanTree(t, {
+      'pip.conf': `[global]\n  ${key} = packages.example.test\n[install]\n${key}:\n    other.example.test\n`,
+    });
+    assert.deepEqual(byRule(result, PIP_RULE).map(({ line, column }) => [line, column]), [[2, 3], [4, 1]]);
+  });
+}
+
+test('pip configuration normalization preserves near misses and empty values', async (t) => {
+  const result = await scanTree(t, {
+    'pip.conf': [
+      '[global]',
+      'trusted_hostname = packages.example.test',
+      '--trusted-hostname = packages.example.test',
+      '-trusted-host = packages.example.test',
+      '----trusted-host = packages.example.test',
+      'trusted__host = packages.example.test',
+      '# trusted_host = packages.example.test',
+      '; --trusted-host = packages.example.test',
+      'trusted_host =',
+      '--trusted-host =',
+      'cert = ca.pem',
+      '    --trusted-host = literal.example.test',
+      '',
+    ].join('\n'),
+    'requirements.txt': '--trusted_host packages.example.test\n--TRUSTED-HOST packages.example.test\n',
+  });
+  assert.deepEqual(byRule(result, PIP_RULE), []);
+});
+
 test('pip trusted hosts cap findings deterministically', async (t) => {
   for (const name of ['requirements.txt', 'pip.conf']) {
     const content = name === 'pip.conf'

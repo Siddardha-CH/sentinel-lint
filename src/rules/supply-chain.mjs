@@ -324,7 +324,7 @@ export const pipTrustedHostRule = defineRule({
         pending = null;
         if (entry === null || section === '') continue;
         pending = {
-          indent, trusted: entry[2].toLowerCase() === 'trusted-host',
+          indent, trusted: entry[2].toLowerCase().replace(/_/g, '-').replace(/^--/, '') === 'trusted-host',
           line: index + 1, column: entry[1].length + 1, reported: false,
         };
         if (pending.trusted && entry[3].trim() !== '') {
