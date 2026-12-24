@@ -4,6 +4,10 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 
 ## [Unreleased]
 
+### Fixed
+
+- `actions/env-file-injection` no longer reports an expression that reads untrusted input but can only be fixed text, true or false.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added
