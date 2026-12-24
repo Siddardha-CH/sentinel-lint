@@ -142,6 +142,60 @@ test('repo/dangerous-html-sink flags innerHTML assignment', async (t) => {
   assert.equal(findings[0].cwe, 'CWE-79');
 });
 
+test('repo/dangerous-html-sink ignores complete string and null HTML assignments', async (t) => {
+  const result = await scanTree(t, {
+    'src/app.js': [
+      'chart.innerHTML = "";',
+      'button.innerHTML = "Copied!"',
+      'node.outerHTML = null;',
+      'node.innerHTML = /* clear */ \'it\\\'s ready\';',
+      'if (ready) { node.outerHTML = "Done" }',
+      'node.outerHTML = `Done`;',
+      'node.innerHTML = "last"',
+    ].join('\n'),
+    'src/index.html': '<script>node.innerHTML = "Ready";</script>\n',
+  });
+  assert.deepEqual(byRule(result, 'repo/dangerous-html-sink'), []);
+});
+
+test('repo/dangerous-html-sink still flags literals within larger expressions', async (t) => {
+  const result = await scanTree(t, {
+    'src/app.js': [
+      'node.innerHTML = "a" + value;',
+      'node.outerHTML = "a" /* keep scanning across comments */',
+      '  + value;',
+      'node.innerHTML = `hello ${value}`;',
+      'node.innerHTML = "a"',
+      '  .replace("a", value);',
+      'node.innerHTML = null',
+      '  ?? value;',
+      'node.outerHTML = "a" /*',
+      '*/ + value;',
+      'node.innerHTML = `a',
+      '` value',
+    ].join('\n'),
+  });
+  const findings = byRule(result, 'repo/dangerous-html-sink');
+  assert.deepEqual(findings.map(({ line }) => line), [1, 2, 4, 5, 7, 9, 11]);
+});
+
+test('a line comment ends at every line break of the language', async (t) => {
+  const breaks = ['\n', '\r', '\r\n', '\u2028', '\u2029'];
+  const files = {};
+  breaks.forEach((end, index) => {
+    files[`src/html${index}.js`] = `node.innerHTML = "a" // note${end}  + value;`;
+    files[`src/eval${index}.js`] = `start(); // note${end}eval(input);`;
+    files[`src/text${index}.jsx`] = `const a = <p>don't</p>; // it's${end}eval(input);`;
+  });
+  breaks.slice(0, 3).forEach((end, index) => {
+    files[`src/shell${index}.py`] = `import subprocess\n# it's a note${end}subprocess.run(command, shell=True)${end}`;
+  });
+  const result = await scanTree(t, files);
+  assert.deepEqual(byRule(result, 'repo/dangerous-html-sink').map(({ file }) => file).sort(), breaks.map((_, index) => `src/html${index}.js`));
+  assert.equal(byRule(result, 'repo/dangerous-eval').length, breaks.length * 2);
+  assert.equal(byRule(result, 'repo/python-subprocess-shell-true').length, 3);
+});
+
 test('repo/dangerous-html-sink flags dangerouslySetInnerHTML in JSX', async (t) => {
   const result = await scanTree(t, {
     'src/View.jsx': 'export const View = (props) => <div dangerouslySetInnerHTML={{ __html: props.html }} />;\n',
