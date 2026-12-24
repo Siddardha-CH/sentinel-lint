@@ -4,9 +4,25 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
 ### Added
 
 - Added `--fix`, which repairs `actions/script-injection` findings by moving the expression into `env:` and using a quoted variable, and `--fix-dry-run`, which prints the change as a diff and writes nothing. Cases that are not clear are skipped and listed with a reason. Contributed by [@thecodeworm](https://github.com/thecodeworm) in [#100](https://github.com/draarivpatel-ui/sentinel-lint/pull/100).
+- Added `container/compose-apparmor-unconfined`, which reports a Compose service that turns AppArmor off with `security_opt`. Contributed by [@musaaak](https://github.com/musaaak) in [#132](https://github.com/draarivpatel-ui/sentinel-lint/pull/132).
+- Added `supply-chain/pip-http-index-url`, which reports a pip package index that is set with plain `http://`. Contributed by [@AK-Lmn](https://github.com/AK-Lmn) in [#134](https://github.com/draarivpatel-ui/sentinel-lint/pull/134).
+
+### Fixed
+
+- `repo/dangerous-html-sink` no longer reports `innerHTML` or `outerHTML` set to one plain string or `null`. Contributed by [@AK-Lmn](https://github.com/AK-Lmn) in [#133](https://github.com/draarivpatel-ui/sentinel-lint/pull/133).
+- `container/*` rules no longer read `Dockerfile.md` and lower case names with a common source code extension, such as `dockerfile.py`, as Dockerfiles. Contributed by [@thecodeworm](https://github.com/thecodeworm) in [#130](https://github.com/draarivpatel-ui/sentinel-lint/pull/130).
+- `actions/script-injection` and `actions/github-script-injection` no longer report an expression that reads untrusted input but can only be fixed text, true or false. Contributed by [@thecodeworm](https://github.com/thecodeworm) in [#131](https://github.com/draarivpatel-ui/sentinel-lint/pull/131).
+
+### Security
+
+This made a scan pass although a rule should have reported something.
+
+- A comment in JavaScript or Python ends at every line break of the language, also at a lone carriage return, U+2028 or U+2029. Before, the code after such a break was read as part of the comment, and no rule saw it.
 
 ### Fixed
 
@@ -217,7 +233,8 @@ A security release. Update if you use sentinel-lint to block pull requests.
 - Repositories using external fetch or browser MCP servers beside privileged filesystem, shell or git servers may see new findings. Prefer read-only or sandboxed server configuration.
 - Safer double-quoted env references remain accepted, but unsafe unquoted, command-position, eval, source and shell `-c` uses can now fail scans at error severity.
 
-[Unreleased]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.6.0...v0.7.0

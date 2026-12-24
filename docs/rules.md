@@ -46,6 +46,13 @@ Workflow inputs count as one line there.
 An env value that can only be fixed text, true or false, such as
 `${{ startsWith(github.event.issue.title, 'x') }}`, is not untrusted.
 
+The same holds for an expression directly in `run:`.
+`${{ inputs.beta && '--tag beta' || '' }}` can only print text that you wrote, so
+it is not reported. `${{ inputs.beta || '--tag beta' }}` can print the input, so
+it is reported. So is `${{ secrets[inputs.name] }}`, where the input picks the value.
+An input that only chooses between values you named, such as
+`${{ inputs.prod && secrets.LIVE || secrets.TEST }}`, is not reported.
+
 Not covered: `defaults.run.shell`, and untrusted text that arrives through a step output or a matrix
 value. The `script:` input of `actions/github-script` has its own rule, below.
 
@@ -83,7 +90,9 @@ runs that input as JavaScript, so the expanded text becomes code.
 An expression inside a JavaScript comment is still reported, because a newline
 in the value ends the comment. The rule uses the same list of untrusted contexts
 as `actions/script-injection` and reads the same spellings of an expression and
-of the YAML around it, including `env.NAME` with an untrusted value.
+of the YAML around it, including `env.NAME` with an untrusted value. An
+expression that can only be fixed text, true or false is not reported here
+either.
 
 ## actions/expression-dataflow
 
@@ -412,6 +421,11 @@ Protective warnings that tell the reader never to run the command are ignored.
 - OWASP: A05:2021-Security Misconfiguration
 - Files: `Dockerfile`, `Dockerfile.*` and `*.dockerfile`
 
+`Dockerfile.md` is documentation and is not read, in upper or lower case. A
+name with a common source code extension, such as `dockerfile.py` or
+`dockerfile.test.ts`, is not read either when it starts in lower case.
+`Dockerfile.go` is still read as a Dockerfile.
+
 Flags a final image stage with no effective `USER` instruction. A variable such
 as `USER ${APP_USER}` counts as an explicit decision because the scanner cannot
 evaluate build arguments. A final `FROM base` does not inherit `USER` evidence
@@ -654,6 +668,33 @@ under `environment` or other settings stay clean. Sharing the host PID or
 IPC namespace removes process or shared-memory isolation between the container
 and the host. Remove both settings or scope IPC to `ipc: shareable` or a named
 service instead.
+
+## container/compose-apparmor-unconfined
+
+- Severity: error
+- CWE: CWE-250
+- OWASP: A05:2021-Security Misconfiguration
+- Files: Compose YAML files
+
+Flags `security_opt` entries that disable AppArmor confinement, such as
+`apparmor:unconfined` or `apparmor=unconfined`. Quoted and unquoted values,
+inline flow lists, YAML aliases, `<<` merge keys and Compose
+`${VAR:-default}` expressions are recognized, and matches are case-insensitive.
+
+```yaml
+services:
+  app:
+    image: example/app:1.0.0
+    security_opt:
+      - no-new-privileges:true    # clean
+      - apparmor:docker-default   # clean
+      - apparmor:unconfined       # finding
+```
+
+Remove the unconfined entry and use the default profile or an approved named
+profile such as `apparmor:docker-default`. A service's own `security_opt`
+overrides a merged `<<` key. Comments and other `security_opt` values stay
+clean.
 
 ## k8s/privileged-container
 
@@ -1214,8 +1255,11 @@ and column values still match the source.
 - Files: the same JavaScript and markup globs
 
 Flags `dangerouslySetInnerHTML`, `.innerHTML =` / `.outerHTML =` and
-`document.write`. Use `textContent`, an escaping template engine or a
-maintained sanitizer.
+`document.write`. Assignments to `innerHTML` or `outerHTML` are ignored when
+the entire value is a single string literal, a template literal without
+interpolation, or `null`. Concatenation and interpolated templates are still
+reported. Use `textContent`, an escaping
+template engine or a maintained sanitizer.
 
 ## repo/child-process-injection
 
@@ -1547,6 +1591,28 @@ credentials. Comments, `index-url` alone, empty values and entries outside a
 `[section]` header in `pip.conf` stay clean. Replace `extra-index-url` with a
 single `--index-url` that combines or proxies both indexes, or pin exact
 versions with hashes. Findings are capped at 100 per file.
+
+## supply-chain/pip-http-index-url
+
+- Severity: warning
+- CWE: CWE-319
+- Files: `**/requirements*.txt`, `**/constraints*.txt`, `**/pip.conf`, `**/pip.ini`
+
+Reports plaintext `http://` package indexes set through `--index-url` or
+`-i` in requirements and constraints files, or through `index-url` inside
+a section of `pip.conf` or `pip.ini`. Use the HTTPS address of the index to
+protect downloads from on-path tampering.
+
+```text
+# finding
+--index-url http://packages.example.com/simple
+
+# safe
+--index-url https://packages.example.com/simple
+```
+
+Localhost and IPv4 and IPv6 loopback indexes stay clean. Finding messages omit
+URLs, which may contain credentials. Findings are capped at 100 per file.
 
 ## terraform/public-bucket-acl
 

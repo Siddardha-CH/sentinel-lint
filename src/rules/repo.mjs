@@ -38,6 +38,16 @@ function mayStartRegex(text, start) {
   return lineStart || REGEX_BEFORE.has(text[previous]) || REGEX_KEYWORD.test(text.slice(Math.max(0, previous - 11), previous + 1));
 }
 
+// Every character that ends a line comment, not only "\n". A break that is not
+// known here would hide the code after a comment.
+const JS_LINE_END = /[\n\r\u2028\u2029]/g;
+const PYTHON_LINE_END = /[\n\r]/g;
+
+function lineEndAfter(text, start, lineEnd) {
+  lineEnd.lastIndex = start;
+  return lineEnd.exec(text)?.index ?? text.length;
+}
+
 /**
  * Find where the regular expression literals of a text end. The returned
  * function takes the offset of a "/" and gives the offset after the closing
@@ -54,8 +64,7 @@ function regexLiteralEnds(text) {
 
   function readLine(start) {
     from = start;
-    lineEnd = text.indexOf('\n', start);
-    if (lineEnd === -1) lineEnd = text.length;
+    lineEnd = lineEndAfter(text, start, JS_LINE_END);
     const length = lineEnd - from;
     outside = new Int32Array(length + 2).fill(-1);
     inside = new Int32Array(length + 2).fill(-1);
@@ -128,8 +137,7 @@ export function maskJsSource(text, options = {}) {
     if (char === '/') {
       const next = text[index + 1];
       if (next === '/') {
-        let end = text.indexOf('\n', index);
-        if (end === -1) end = text.length;
+        const end = lineEndAfter(text, index, JS_LINE_END);
         blank(index, end);
         index = end;
         continue;
@@ -150,7 +158,7 @@ export function maskJsSource(text, options = {}) {
     } else if ((char === '"' || char === "'") && index >= openUntil[char]) {
       const start = index + 1;
       index = start;
-      while (index < text.length && text[index] !== char && text[index] !== '\n') index += text[index] === '\\' ? 2 : 1;
+      while (index < text.length && text[index] !== char && text[index] !== '\n' && text[index] !== '\r') index += text[index] === '\\' ? 2 : 1;
       if (text[index] !== char) {
         // No string stays open at the end of a line, so this is an apostrophe in JSX text.
         openUntil[char] = index;
@@ -301,6 +309,24 @@ const dangerousEval = defineRule({
   },
 });
 
+// Match a single string or null at the start of the right-hand side, and the space behind it.
+const PLAIN_HTML_VALUE = /\s*(?:"(?:[^"\\\r\n\u2028\u2029]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\r\n\u2028\u2029]|\\(?:\r\n|[\s\S]))*'|`(?:[^`\\$]|\\[\s\S]|\$(?!\{))*`|null)(\s*)/y;
+const EXPRESSION_CONTINUATION = /(?:[.([`?=!<>+*/%&|^:-]|(?:in|instanceof|as|satisfies)\b)/y;
+
+function isPlainHtmlAssignment(text, start) {
+  PLAIN_HTML_VALUE.lastIndex = start;
+  const match = PLAIN_HTML_VALUE.exec(text);
+  if (match === null) return false;
+
+  const end = PLAIN_HTML_VALUE.lastIndex;
+  if (end === text.length || ';,)]}'.includes(text[end])) return true;
+  // A line break can terminate the assignment, unless the next token can
+  // extend the value, such as a binary operator or property access.
+  if (!/[\r\n\u2028\u2029]/.test(match[1])) return false;
+  EXPRESSION_CONTINUATION.lastIndex = end;
+  return !EXPRESSION_CONTINUATION.test(text);
+}
+
 const dangerousHtmlSink = defineRule({
   id: 'repo/dangerous-html-sink',
   title: 'Code writes untrusted data into an HTML sink',
@@ -313,27 +339,37 @@ const dangerousHtmlSink = defineRule({
   fix: 'Use textContent, a templating engine that escapes by default, or a maintained sanitizer such as DOMPurify before assigning HTML.',
   appliesTo: [...JS_GLOBS, ...MARKUP_GLOBS],
   check(ctx) {
+    const source = isMarkupFile(ctx.file) ? maskHtmlComments(ctx.text) : ctx.text;
     let masked;
     if (ctx.file.ext === '.vue' || ctx.file.ext === '.svelte') {
-      masked = maskJsSource(maskHtmlComments(ctx.text), { strings: true });
+      masked = maskJsSource(source, { strings: true });
     } else if (isMarkupFile(ctx.file)) {
-      masked = maskHtmlComments(ctx.text);
+      masked = source;
     } else {
-      masked = maskJsSource(ctx.text, { strings: true });
+      masked = maskJsSource(source, { strings: true });
     }
 
+    const assignment = { name: 'innerHTML or outerHTML assignment', regex: /\.(?:inner|outer)HTML\s*=/g };
     const sinks = [
       { name: 'dangerouslySetInnerHTML', regex: /\bdangerouslySetInnerHTML\b/g },
-      { name: 'innerHTML or outerHTML assignment', regex: /\.(?:inner|outer)HTML\s*=/g },
+      assignment,
       { name: 'document.write()', regex: /\bdocument\.write(?:ln)?\s*\(/g },
     ];
 
     const findings = [];
     const seen = new Set();
+    let assignmentSource;
     for (const sink of sinks) {
       sink.regex.lastIndex = 0;
       let match = sink.regex.exec(masked);
       while (match !== null) {
+        if (sink === assignment) {
+          assignmentSource ??= maskJsSource(source);
+          if (isPlainHtmlAssignment(assignmentSource, sink.regex.lastIndex)) {
+            match = sink.regex.exec(masked);
+            continue;
+          }
+        }
         if (!seen.has(match.index)) {
           seen.add(match.index);
           const { line, column } = positionAt(masked, match.index);
@@ -662,8 +698,7 @@ function maskPythonSource(text) {
   while (index < text.length) {
     const char = text[index];
     if (char === '#') {
-      let end = text.indexOf('\n', index);
-      if (end === -1) end = text.length;
+      const end = lineEndAfter(text, index, PYTHON_LINE_END);
       blank(index, end);
       index = end;
       continue;
@@ -680,7 +715,7 @@ function maskPythonSource(text) {
         }
         if (triple) {
           if (text.slice(index, index + 3) === char.repeat(3)) break;
-        } else if (text[index] === char || text[index] === '\n') {
+        } else if (text[index] === char || text[index] === '\n' || text[index] === '\r') {
           break;
         }
         index += 1;
