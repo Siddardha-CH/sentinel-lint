@@ -3205,3 +3205,62 @@ test('regression: one-line case arms stay conditional', () => {
   assert.equal(found.length, 1);
   assert.equal(found[0].kind, 'dangerous-consumer');
 });
+
+test('regression: descriptors behind a name, an exec or an inner shell keep their input', () => {
+  for (const script of [
+    'fd=3\nexec {fd}<<< "$TAINTED"\nread -u "$fd" V\neval "$V"',
+    'exec {fd}<<< "$TAINTED"\nread -u 10 V\neval "$V"',
+    'exec {fd}<<< "$TAINTED"\nbash /dev/fd/$fd',
+    'exec {fd}<<< "$TAINTED"\nsource "/dev/fd/${fd}"',
+    'exec 3<<< "$TAINTED" bash -c \'read -u 3 V; eval "$V"\'',
+    'exec 3<<< "$TAINTED"\nbash -c \'read -u 3 V; eval "$V"\'',
+    'exec 3<<< "$TAINTED"\nsh -c \'. /dev/fd/3\'',
+    'exec 3<<< "$TAINTED"\neval \'read -u 3 V; eval "$V"\'',
+    'exec 3<<< "$TAINTED"\neval "$(cat /dev/fd/3)"',
+    'bash -c \'read V; eval "$V"\' <<< "$TAINTED"',
+  ]) assert.equal(events(script).length, 1, script);
+});
+
+test('regression: input behind any compound command or a function call reaches what is inside', () => {
+  for (const script of [
+    '{ read V; eval "$V"; } <<< "$TAINTED"',
+    '{ read -u 3 V; eval "$V"; } 3<<< "$TAINTED"',
+    '( read V; eval "$V" ) <<< "$TAINTED"',
+    'if true; then read V; eval "$V"; fi <<< "$TAINTED"',
+    'case x in x) read V; eval "$V";; esac <<< "$TAINTED"',
+    'f() { read V; eval "$V"; }\nf <<< "$TAINTED"',
+    'f() { read -u 3 V; eval "$V"; }\nexec 3<<< "$TAINTED"\nf',
+  ]) assert.equal(events(script).length, 1, script);
+});
+
+test('regression: input of a program that can run it is reported', () => {
+  for (const script of [
+    'python3 <<< "$TAINTED"',
+    'python3 - <<< "$TAINTED"',
+    'exec 3<<< "$TAINTED"\npython3 /dev/fd/3',
+    'exec 3<<< "$TAINTED"\nnode <&3',
+    'ssh host <<< "$TAINTED"',
+    'docker exec -i box bash <<< "$TAINTED"',
+    'xargs -I{} sh -c "{}" <<< "$TAINTED"',
+    'some-unknown-tool <<< "$TAINTED"',
+    'awk -f - data.txt <<< "$TAINTED"',
+    'tee run.sh <<< "$TAINTED"\nbash run.sh',
+    'tr a b <<< "$TAINTED" > "$FILE"\nbash "$FILE"',
+  ]) assert.equal(events(script).length, 1, script);
+});
+
+test('input that a program only reads as data stays quiet', () => {
+  for (const script of [
+    'jq -r .title <<< "$TAINTED"',
+    'grep -q fix <<< "$TAINTED"',
+    'python3 check.py <<< "$TAINTED"',
+    'python3 -c "import sys; print(len(sys.stdin.read()))" <<< "$TAINTED"',
+    'gh pr comment 1 --body-file - <<< "$TAINTED"',
+    'exec 3<<< "$TAINTED"\nread -u 3 V\necho "$V"',
+    'exec {fd}<<< "$TAINTED"\nread V\neval "$V"',
+    '{ read V; echo "$V"; } <<< "$TAINTED"',
+    'say() { read V; echo "$V"; }\nsay <<< "$TAINTED"',
+    'while read -r L; do echo "echo ok" | bash; done <<< "$TAINTED"',
+    'exec 3<<< "$TAINTED"\nexec 3<&-\nbash script.sh',
+  ]) assert.deepEqual(events(script), [], script);
+});
