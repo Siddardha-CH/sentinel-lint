@@ -177,21 +177,26 @@ test('regression: here-string input taints read and mapfile target names', () =>
 test('regression: only the first word of a whole array command names the command', () => {
   for (const script of [
     'a=(one "$TAINTED")\n"${a[@]}"',
-    'a=(one "$TAINTED")\n${a[@]}',
     'a=(one "$TAINTED")\n${a[0]}',
     'a=(one "$TAINTED")\na+=(two)\n"${a[@]}"',
     'a[0]=one\na[1]="$TAINTED"\n"${a[@]}"',
+    'first=one\na=($first "$TAINTED")\n"${a[@]}"',
+    'b=(one)\na=("${b[@]}" "$TAINTED")\n"${a[@]}"',
   ]) {
     assert.equal(events(script).length, 0, script);
   }
 
   for (const [script, kind] of [
     ['a=("$TAINTED" one)\n"${a[@]}"', 'command-word'],
+    ['a=(one "$TAINTED")\n${a[@]}', 'command-word'],
     ['a[0]="$TAINTED"\n"${a[@]}"', 'command-word'],
+    ['first=""\na=($first "$TAINTED")\n"${a[@]}"', 'command-word'],
+    ['b=()\na=("${b[@]}" "$TAINTED")\n"${a[@]}"', 'command-word'],
     ['a=(bash -c "$TAINTED")\n"${a[@]}"', 'dangerous-consumer'],
     ['a=(eval "$TAINTED")\n"${a[@]}"', 'dangerous-consumer'],
     ['a=(sh -c "$TAINTED" x)\n"${a[@]}"', 'dangerous-consumer'],
     ['a=(env bash -c "$TAINTED")\n"${a[@]}"', 'dangerous-consumer'],
+    ['b=(bash -c)\na=("${b[@]}" "$TAINTED")\n"${a[@]}"', 'dangerous-consumer'],
   ]) {
     const found = events(script);
     assert.equal(found.length, 1, script);

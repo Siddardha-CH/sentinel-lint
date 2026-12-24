@@ -2423,6 +2423,51 @@ function assignmentValueWord(word, assignment) {
   return { ...word, start: valueStart, parts };
 }
 
+/** A fixed field made when an unquoted array expansion is split. */
+function staticArrayPiece(text, sourceWord) {
+  const part = makeLiteral(text, sourceWord.start, sourceWord.end);
+  return {
+    word: { ...sourceWord, parts: [part] },
+    use: null,
+    incomplete: false,
+    staticText: text,
+    countCertain: true,
+  };
+}
+
+/**
+ * The array elements one word in `NAME=(...)` makes, or null when word
+ * splitting or another array makes their number uncertain. A quoted
+ * `${OTHER[@]}` copies exactly the elements that are known about OTHER.
+ */
+function arrayWordPieces(word, state, scanState, context) {
+  const direct = arrayElementModel(word, scanState, context, true);
+  const part = word.parts.length === 1 ? word.parts[0] : null;
+  if (part?.kind === 'var' && (part.arraySubscript === null || part.arraySubscript === undefined)) {
+    const fixed = context.fixedValue?.(part.name) ?? null;
+    if (fixed !== null && part.quoted === 'double') return [staticArrayPiece(fixed, word)];
+    if (fixed !== null && part.quoted === 'unquoted' && context.fixedValue?.('IFS') === ' \t\n') {
+      if (/^[ \t\n]*$/.test(fixed)) return [];
+      return fixed.split(/[ \t\n]+/).filter((piece) => piece !== '').map((piece) => staticArrayPiece(piece, word));
+    }
+  }
+  if (part?.kind !== 'var' || part.arraySubscript !== '@') {
+    return direct.countCertain && !direct.incomplete ? [direct] : null;
+  }
+  const nested = state.getArray(part.name);
+  if (nested?.exact !== true) return null;
+  const elements = nested.elements.filter((element) => element !== null);
+  if (part.quoted === 'double') return elements;
+  const pieces = [];
+  for (const element of elements) {
+    if (element.staticText === null) return null;
+    if (!/^[ \t\n]*$/.test(element.staticText)) {
+      for (const text of element.staticText.split(/[ \t\n]+/).filter((piece) => piece !== '')) pieces.push(staticArrayPiece(text, element.word));
+    }
+  }
+  return pieces;
+}
+
 const MAX_TRACKED_ARRAY_INDEX = 4096;
 
 function unknownArrayModel() {
@@ -2443,8 +2488,13 @@ function putArrayElement(elements, index, element) {
  */
 function arrayModelAfterAssignment(word, state, scanState, context, assignment, mustRun) {
   if (word.arrayAssignment === true) {
-    const additions = (word.arrayElements ?? []).map((element) => arrayElementModel(element, scanState, context, true));
-    if (!mustRun || additions.some((element) => !element.countCertain || element.incomplete)) return unknownArrayModel();
+    const additions = [];
+    for (const elementWord of word.arrayElements ?? []) {
+      const pieces = arrayWordPieces(elementWord, state, scanState, context);
+      if (pieces === null) return unknownArrayModel();
+      additions.push(...pieces);
+    }
+    if (!mustRun) return unknownArrayModel();
     let elements = [];
     let offset = 0;
     if (assignment.appends) {
@@ -2832,10 +2882,10 @@ function standaloneWholeArrayExpansion(word, part) {
 
 /** The use of one exactly known indexed array element, or null when the element is clean or empty. */
 function exactIndexedArrayUse(part, arrayProvenance, state) {
-  if (!/^\d+$/.test(part.arraySubscript ?? '')) return undefined;
+  if (part.arraySubscript !== null && part.arraySubscript !== undefined && !/^\d+$/.test(part.arraySubscript)) return undefined;
   const model = state.getArray(part.name);
   if (model?.exact !== true) return undefined;
-  const index = Number(part.arraySubscript);
+  const index = part.arraySubscript === null || part.arraySubscript === undefined ? 0 : Number(part.arraySubscript);
   const element = index < model.elements.length ? model.elements[index] : null;
   if (element === null || element.use === null) return { use: null };
   return {
@@ -2850,7 +2900,7 @@ function exactIndexedArrayUse(part, arrayProvenance, state) {
  * certain, so the caller keeps its conservative whole-array report.
  */
 function reportExactArrayCommand(part, arrayProvenance, model, events) {
-  if (model?.exact !== true) return false;
+  if (part.quoted !== 'double' || model?.exact !== true) return false;
   const elements = model.elements.filter((element) => element !== null);
   if (elements.length === 0) return true;
   const arrayWords = elements.map((element) => element.word);
@@ -2862,6 +2912,7 @@ function reportExactArrayCommand(part, arrayProvenance, model, events) {
     : -1;
   const trapped = candidate.commandName === 'trap' ? trapOperand(arrayWords, candidate.effectiveIndex) : -1;
   const runsOperands = candidate.commandName === 'eval' || candidate.commandName === 'source' || candidate.commandName === '.';
+  const reported = new Set();
   for (const [index, element] of elements.entries()) {
     if (element.use === null) continue;
     let kind = null;
@@ -2878,7 +2929,10 @@ function reportExactArrayCommand(part, arrayProvenance, model, events) {
     } else if (index === candidate.effectiveIndex) {
       kind = 'command-word';
     }
-    if (kind !== null) addEvent(events, part, arrayProvenance, kind, consumer);
+    if (kind !== null && !reported.has(`${kind}\0${consumer}`)) {
+      reported.add(`${kind}\0${consumer}`);
+      addEvent(events, part, arrayProvenance, kind, consumer);
+    }
   }
   return true;
 }
@@ -3236,7 +3290,15 @@ function analyzeTokens(tokens, state, events, outerContext) {
     if (written.count !== 1 || !fixed.has(name) || (whenEmpty && fixed.get(name) === '')) return false;
     return !isWritten(writes.unknown, 0, to);
   };
-  const context = { ...outerContext, isSet };
+  const fixedValue = (name) => {
+    const written = writes.names.get(name);
+    const to = commands[current].inFunctionBody || commands[current].inLoop ? commands.length : current;
+    if (isWritten(writes.unknown, 0, to)) return null;
+    if ((written?.count ?? 0) === 0) return outerContext.fixedValue?.(name) ?? (name === 'IFS' ? ' \t\n' : null);
+    if (written.count !== 1 || !fixed.has(name)) return null;
+    return fixed.get(name);
+  };
+  const context = { ...outerContext, isSet, fixedValue };
   // What a subshell changed with a builtin, to be put back behind it.
   const subshells = [];
 
@@ -3381,7 +3443,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
         if (count === 1 && !assignment.appends) {
           const copy = state.get(assignment.name);
           if (copy === undefined) {
-            if (canClearTaint && staticWordText(word) !== null) fixed.set(assignment.name, staticWordText(word).slice(assignment.matchLength));
+            if (canClearTaint && word.arrayAssignment !== true && assignment.subscript === null && staticWordText(word) !== null) fixed.set(assignment.name, staticWordText(word).slice(assignment.matchLength));
           } else if (writes.unknown.count === 0 && copy.copyStart === word.start && preCommandState.get(assignment.name) === undefined && isNumberWord(word, assignmentScanState)) {
             state.set(assignment.name, { ...copy, number: true });
           }
@@ -3408,7 +3470,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
           continue;
         }
         if (provenance === undefined || assignmentContext) continue;
-        if (use === null && part.arraySubscript !== null && part.arraySubscript !== undefined) {
+        if (use === null && (part.arraySubscript !== null && part.arraySubscript !== undefined || state.getArray(part.name)?.exact === true)) {
           const indexed = exactIndexedArrayUse(part, provenance, state);
           if (indexed !== undefined) {
             if (indexed.use === null) continue;
