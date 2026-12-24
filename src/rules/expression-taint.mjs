@@ -18,7 +18,7 @@ const RESERVED_COMMAND_PREFIXES = new Set(['then', 'do', 'else', 'elif', 'if', '
 const COMPOUND_HEREDOC_TERMINATORS = new Set(['}', 'done', 'fi', 'esac']);
 const MAX_COMMAND_CANDIDATES = 8;
 const MAX_FRAME_STACK = 256;
-const WRAPPER_COMMANDS = new Set(['command', 'env', 'nice', 'sudo']);
+const WRAPPER_COMMANDS = new Set(['command', 'builtin', 'env', 'nice', 'sudo']);
 // The arguments of a script by number, and all of them.
 const POSITIONAL_RE = /^[0-9@*]$/;
 const POSITIONAL_NAMES = ['@', '*', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
@@ -72,7 +72,15 @@ export function assignmentInfo(word) {
   const rendered = typeof word === 'string' ? word : renderedWord(word);
   const match = /^([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]+)\])?(\+?)=/.exec(rendered);
   if (match === null) return null;
-  return { name: match[1], subscript: match[2] ?? null, appends: match[3] === '+', matchLength: match[0].length, word };
+  const subscriptOffset = match[2] === undefined ? null : match[1].length + 1;
+  return {
+    name: match[1],
+    subscript: match[2] ?? null,
+    subscriptOffset,
+    appends: match[3] === '+',
+    matchLength: match[0].length,
+    word,
+  };
 }
 
 /** Text nested deeper than this counts as text that was not read. */
@@ -277,6 +285,8 @@ function captureBracedVariable(text, dollarIndex, budget, inDouble) {
   const nameEnd = name.lastIndex;
   let operatorIndex = nameEnd;
   let arraySubscript = null;
+  let arraySubscriptStart = null;
+  let arraySubscriptEnd = null;
   if (text[operatorIndex] === '[') {
     let depth = 0;
     for (let cursor = operatorIndex; cursor < text.length; cursor += 1) {
@@ -284,6 +294,8 @@ function captureBracedVariable(text, dollarIndex, budget, inDouble) {
       if (text[cursor] === '[') depth += 1;
       if (text[cursor] === ']' && (depth -= 1) === 0) {
         arraySubscript = text.slice(operatorIndex + 1, cursor);
+        arraySubscriptStart = operatorIndex + 1;
+        arraySubscriptEnd = cursor;
         operatorIndex = cursor + 1;
         break;
       }
@@ -297,6 +309,9 @@ function captureBracedVariable(text, dollarIndex, budget, inDouble) {
     nameEnd,
     operatorIndex,
     arraySubscript,
+    arraySubscriptStart,
+    arraySubscriptEnd,
+    arrayOperation: end !== -1 && operatorIndex < end - 1,
     end,
     operator: operator?.[1] ?? operator?.[2] ?? null,
     wordStart: operator === null ? null : operatorIndex + operator[0].length,
@@ -565,7 +580,20 @@ export function lexShell(input, baseOffset = 0, depth = 0, diagnostics = [], bud
         const readsWord = end !== -1 && wordStart !== null && depth < 8;
         // ${NAME:+word} never prints NAME itself, only the word.
         if (readsWord && operator === '+') addPart({ kind: 'alternative', ...position });
-        else addPart({ kind: 'var', name, ...position, quoted: quote === '"' ? 'double' : 'unquoted', braced: true, prompt: braced.prompt, assigns: readsWord && operator === '=', whenEmpty: text[braced.operatorIndex] === ':', arraySubscript: braced.arraySubscript });
+        else addPart({
+          kind: 'var',
+          name,
+          ...position,
+          quoted: quote === '"' ? 'double' : 'unquoted',
+          braced: true,
+          prompt: braced.prompt,
+          assigns: readsWord && operator === '=',
+          whenEmpty: text[braced.operatorIndex] === ':',
+          arraySubscript: braced.arraySubscript,
+          arraySubscriptStart: braced.arraySubscriptStart === null ? null : baseOffset + braced.arraySubscriptStart,
+          arraySubscriptEnd: braced.arraySubscriptEnd === null ? null : baseOffset + braced.arraySubscriptEnd,
+          arrayOperation: braced.arrayOperation,
+        });
         if (readsWord) addWordParts(wordStart, end - 1, operator === '/');
         index = end === -1 ? braced.nameEnd : end;
         continue;
@@ -1606,9 +1634,36 @@ function joinArrayAssignments(tokens) {
       joined.push(token);
       continue;
     }
+    const closeToken = tokens[close];
+    const trailing = tokens[close + 1];
+    if (trailing?.type === 'word' && trailing.start === closeToken.end) {
+      const pieces = [open, ...words, closeToken, trailing];
+      const parts = [...token.parts];
+      let cursor = token.end;
+      for (const piece of pieces) {
+        if (piece.start > cursor) {
+          parts.push(makeLiteral(' '.repeat(piece.start - cursor), cursor, piece.start));
+        }
+        if (piece.type === 'operator') parts.push(makeLiteral(piece.operator, piece.start, piece.end));
+        else parts.push(...piece.parts);
+        cursor = piece.end;
+      }
+      const scalar = {
+        ...token,
+        end: trailing.end,
+        parts,
+        hadQuote: token.hadQuote || words.some((word) => word.hadQuote) || trailing.hadQuote,
+        hadEscape: token.hadEscape || words.some((word) => word.hadEscape) || trailing.hadEscape,
+      };
+      scalar.text = renderedWord(scalar);
+      joined.push(scalar);
+      changed = true;
+      index = close + 1;
+      continue;
+    }
     joined.push({
       ...token,
-      end: tokens[close].end,
+      end: closeToken.end,
       parts: [...token.parts, ...words.flatMap((word) => word.parts)],
       arrayAssignment: true,
       arrayElements: words,
@@ -2454,6 +2509,7 @@ function arrayWordPieces(word, state, scanState, context) {
   if (part?.kind !== 'var' || part.arraySubscript !== '@') {
     return direct.countCertain && !direct.incomplete ? [direct] : null;
   }
+  if (part.arrayOperation === true) return null;
   const nested = state.getArray(part.name);
   if (nested?.exact !== true) return null;
   const elements = nested.elements.filter((element) => element !== null);
@@ -2469,6 +2525,16 @@ function arrayWordPieces(word, state, scanState, context) {
 }
 
 const MAX_TRACKED_ARRAY_INDEX = 4096;
+
+function explicitArrayElementKey(word) {
+  const match = /^\[([^\]]*)\]=/.exec(renderedWord(word));
+  if (match === null) return null;
+  return {
+    subscript: match[1],
+    matchLength: match[0].length,
+    uncertain: match[1].includes('\u0000') || !/^\d+$/.test(match[1]),
+  };
+}
 
 function unknownArrayModel() {
   return { exact: false, elements: [] };
@@ -2486,32 +2552,42 @@ function putArrayElement(elements, index, element) {
  * `exact` means every expansion word is known to make one element in a known
  * place. Holes are null because bash arrays can be sparse.
  */
-function arrayModelAfterAssignment(word, state, scanState, context, assignment, mustRun) {
+function arrayModelAfterAssignment(word, state, scanState, context, assignment, mustRun, forceUnknown = false) {
   if (word.arrayAssignment === true) {
-    const additions = [];
-    for (const elementWord of word.arrayElements ?? []) {
-      const pieces = arrayWordPieces(elementWord, state, scanState, context);
-      if (pieces === null) return unknownArrayModel();
-      additions.push(...pieces);
-    }
-    if (!mustRun) return unknownArrayModel();
+    if (!mustRun || forceUnknown) return unknownArrayModel();
     let elements = [];
-    let offset = 0;
+    let nextIndex = 0;
     if (assignment.appends) {
       const before = state.getArray(assignment.name);
       if (before !== undefined && before?.exact !== true) return unknownArrayModel();
       elements = before?.exact === true ? before.elements.slice() : [];
-      offset = elements.length;
+      nextIndex = elements.length;
     }
-    for (const [index, element] of additions.entries()) {
-      if (offset + index > MAX_TRACKED_ARRAY_INDEX) return unknownArrayModel();
-      elements = putArrayElement(elements, offset + index, element);
+    for (const elementWord of word.arrayElements ?? []) {
+      const explicit = explicitArrayElementKey(elementWord);
+      if (explicit !== null) {
+        if (assignment.appends || explicit.uncertain) return unknownArrayModel();
+        const index = Number(explicit.subscript);
+        if (index > MAX_TRACKED_ARRAY_INDEX) return unknownArrayModel();
+        const pieces = arrayWordPieces(assignmentValueWord(elementWord, explicit), state, scanState, context);
+        if (pieces === null || pieces.length !== 1) return unknownArrayModel();
+        elements = putArrayElement(elements, index, pieces[0]);
+        nextIndex = index + 1;
+        continue;
+      }
+      const pieces = arrayWordPieces(elementWord, state, scanState, context);
+      if (pieces === null) return unknownArrayModel();
+      for (const piece of pieces) {
+        if (nextIndex > MAX_TRACKED_ARRAY_INDEX) return unknownArrayModel();
+        elements = putArrayElement(elements, nextIndex, piece);
+        nextIndex += 1;
+      }
     }
     return { exact: true, elements };
   }
 
   if (assignment.subscript !== null) {
-    if (assignment.appends || !mustRun || !/^\d+$/.test(assignment.subscript)) return unknownArrayModel();
+    if (assignment.appends || !mustRun || forceUnknown || !/^\d+$/.test(assignment.subscript)) return unknownArrayModel();
     const index = Number(assignment.subscript);
     if (index > MAX_TRACKED_ARRAY_INDEX) return unknownArrayModel();
     const before = state.getArray(assignment.name);
@@ -2546,11 +2622,11 @@ function copyProvenance(name, word, { provenance, derived }, weak) {
   };
 }
 
-function propagateAssignment(word, state, scanState, canClear, mustRun, context, clearName, keep, noteTaintAddition = null) {
+function propagateAssignment(word, state, scanState, canClear, mustRun, context, clearName, keep, noteTaintAddition = null, forceUnknownArray = false) {
   const assignment = assignmentInfo(word);
   if (assignment === null) return false;
   const scan = assignmentTaint(word, scanState, context);
-  const arrayModel = arrayModelAfterAssignment(word, state, scanState, context, assignment, mustRun);
+  const arrayModel = arrayModelAfterAssignment(word, state, scanState, context, assignment, mustRun, forceUnknownArray);
   const updateArrayShape = () => {
     if (arrayModel !== null) state.setArray(assignment.name, arrayModel);
     else if (state.getArray(assignment.name) !== undefined) state.setArray(assignment.name, unknownArrayModel());
@@ -3114,6 +3190,40 @@ function reportOutput(source, state, events, context, consumer) {
   if (useRank(found) === 3) addEvent(events, found.part, found.provenance, 'shell-input', consumer);
 }
 
+function analyzeArraySubscript(subscript, start, state, events, context) {
+  if (subscript === null || subscript === undefined || subscript === '' || subscript === '@' || subscript === '*') return;
+  if (!chargeAnalysisWork(context, Math.max(1, subscript.length))) return;
+  const tokens = lexShell(subscript, start, context.depth + 1, context.diagnostics, context.lexBudget, { doubleBrackets: context.doubleBrackets, line: true });
+  analyzeArithmetic(tokens, state, events, { ...context, depth: context.depth + 1 });
+}
+
+function assignmentSubscriptParts(word, assignment) {
+  const start = word.start + assignment.subscriptOffset;
+  const parts = [];
+  for (const part of word.parts) {
+    if (part.end <= start) continue;
+    if (part.kind !== 'literal' || part.name !== undefined) {
+      parts.push(part);
+      continue;
+    }
+    const offset = Math.max(0, start - part.start);
+    const close = part.text.indexOf(']=', offset);
+    const before = part.text.slice(offset, close === -1 ? undefined : close);
+    if (before !== '') {
+      const pieceStart = part.start + offset;
+      parts.push({ ...part, text: before, start: pieceStart, end: pieceStart + before.length });
+    }
+    if (close !== -1) return { start, end: part.start + close, parts };
+  }
+  return null;
+}
+
+function analyzeAssignmentArraySubscript(word, assignment, state, events, context) {
+  const subscript = assignmentSubscriptParts(word, assignment);
+  if (subscript === null || subscript.parts.length === 0) return;
+  analyzeArithmetic([{ type: 'word', start: subscript.start, end: subscript.end, parts: subscript.parts }], state, events, context);
+}
+
 /**
  * Report attacker text in arithmetic. There bash also reads a bare name as a
  * variable, and it runs a command in a subscript of the value. A bare name is
@@ -3243,6 +3353,18 @@ function applyGroupBuffers(command, state) {
   }
 }
 
+function associativeArrayDeclaration(words, candidates, wordIndex) {
+  return candidates.some((candidate) => {
+    if (candidate.commandName !== 'declare' && candidate.commandName !== 'local' && candidate.commandName !== 'typeset') return false;
+    for (let index = candidate.effectiveIndex + 1; index < wordIndex; index += 1) {
+      const text = staticWordText(words[index]);
+      if (text === '--') break;
+      if (text !== null && text.startsWith('-') && text.includes('A')) return true;
+    }
+    return false;
+  });
+}
+
 function unsetVariableNames(words, commandIndex) {
   const names = [];
   let options = true;
@@ -3258,6 +3380,26 @@ function unsetVariableNames(words, commandIndex) {
     }
     options = false;
     if (text !== null && /^[A-Za-z_][A-Za-z0-9_]*$/.test(text)) names.push(text);
+  }
+  return names;
+}
+
+function unsetArrayElementNames(words, commandIndex) {
+  const names = [];
+  let options = true;
+  for (let index = commandIndex + 1; index < words.length; index += 1) {
+    const text = staticWordText(words[index]);
+    if (options && text === '--') {
+      options = false;
+      continue;
+    }
+    if (options && text !== null && text.startsWith('-')) {
+      if (text === '-v') continue;
+      return [];
+    }
+    options = false;
+    const match = text === null ? null : /^([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]$/.exec(text);
+    if (match !== null) names.push({ name: match[1], subscript: match[2] });
   }
   return names;
 }
@@ -3409,6 +3551,9 @@ function analyzeTokens(tokens, state, events, outerContext) {
 
       for (const part of word.parts) {
         if (part.kind === 'substitution') analyzeSubstitution(part, stateWithLiveAssignments(preCommandState, visible), events, context);
+        if (part.arraySubscriptStart !== null && part.arraySubscriptStart !== undefined) {
+          analyzeArraySubscript(part.arraySubscript, part.arraySubscriptStart, stateWithLiveAssignments(preCommandState, visible), events, context);
+        }
         if (part.assigns !== true) continue;
         // ${NAME:=word} stores the word in a name that is empty.
         if (isSet(part.name, part.whenEmpty)) continue;
@@ -3426,8 +3571,19 @@ function analyzeTokens(tokens, state, events, outerContext) {
         assignmentOnlyCommand || builtinAssignment || (firstCandidateIndex !== -1 && wordIndex < firstCandidateIndex)
       );
 
+      if (assignmentContext && assignment.subscript !== null) {
+        analyzeAssignmentArraySubscript(
+          word,
+          assignment,
+          stateWithLiveAssignments(preCommandState, visible),
+          events,
+          context,
+        );
+      }
+
       if (assignmentContext && (assignmentOnlyCommand || builtinAssignment)) {
         const assignmentScanState = stateWithLiveAssignments(preCommandState, visible);
+        const forceUnknownArray = associativeArrayDeclaration(words, candidates, wordIndex);
         propagateAssignment(
           word,
           state,
@@ -3438,6 +3594,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
           clearName,
           keep,
           (name) => noteTaintAdditionForCommand(command, name),
+          forceUnknownArray,
         );
         const { count } = writes.names.get(assignment.name) ?? {};
         if (count === 1 && !assignment.appends) {
@@ -3530,8 +3687,11 @@ function analyzeTokens(tokens, state, events, outerContext) {
     const arithmetic = resolved.commandName === 'let' ? words.slice(resolved.effectiveIndex + 1) : words.filter((word) => word.arithmetic === true);
     analyzeArithmetic(arithmetic, preCommandState, events, context);
 
-    if (resolved.commandName === 'unset' && canClearTaint) {
-      for (const name of unsetVariableNames(words, resolved.effectiveIndex)) clearName(name);
+    if (resolved.commandName === 'unset') {
+      if (canClearTaint) for (const name of unsetVariableNames(words, resolved.effectiveIndex)) clearName(name);
+      for (const element of unsetArrayElementNames(words, resolved.effectiveIndex)) {
+        if (state.getArray(element.name)?.exact === true) state.setArray(element.name, unknownArrayModel());
+      }
     }
 
     if (resolved.commandName === 'printf') {

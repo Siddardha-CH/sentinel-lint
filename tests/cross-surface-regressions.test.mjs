@@ -216,6 +216,48 @@ test('regression: uncertain array element order keeps whole array command report
   }
 });
 
+test('regression: array subscripts are arithmetic and can run input', () => {
+  for (const script of [
+    'a=()\na[$TAINTED]=v',
+    'a=()\necho "${a[$TAINTED]}"',
+    'a=(fixed)\necho "${a[TAINTED]}"',
+    'a=()\na[0]="$TAINTED"\necho "${a[$TAINTED]}"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, 'test-expansion', script);
+  }
+  assert.equal(events('a=()\necho "${a[0]}"').length, 0);
+  const scalar = events('a=("$TAINTED")b\n[[ $(( ${a[0]} )) -eq 1 ]]');
+  assert.equal(scalar.length, 1);
+  assert.equal(scalar[0].kind, 'test-expansion');
+});
+
+test('regression: builtin eval still consumes shell text', () => {
+  for (const script of [
+    'builtin eval "$TAINTED"',
+    'case x in ?) builtin eval "$TAINTED" ;; esac',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, 'dangerous-consumer', script);
+  }
+});
+
+test('regression: changed or keyed array order keeps whole array command reports', () => {
+  for (const script of [
+    'a=(one "$TAINTED")\nunset \'a[0]\'\n"${a[@]}"',
+    'a=(one "$TAINTED")\na=("${a[@]:1}")\n"${a[@]}"',
+    'declare -A a=([k]=one [z]="$TAINTED")\n"${a[@]}"',
+    'a=([1]=one [0]="$TAINTED")\n"${a[@]}"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, 'command-word', script);
+  }
+  assert.equal(events('a=([0]=one [1]="$TAINTED")\n"${a[@]}"').length, 0);
+});
+
 test('regression: shell wrappers and combined shell flags resolve to the shell code operand', () => {
   for (const script of [
     'env sh -ec "$TAINTED"',

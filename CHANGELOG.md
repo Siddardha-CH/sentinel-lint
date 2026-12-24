@@ -16,6 +16,10 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 - `actions/self-hosted-runner-on-pr` now understands a job condition that can only be true for a schedule run, such as a comparison with the nonempty `github.event.schedule` value. Empty and unequal comparisons still do not count as guards.
 - `repo/tls-reject-unauthorized-false` no longer scans compile-only `*.test-d.ts` and `*.test-d.tsx` type tests. Runtime TypeScript and JavaScript are still scanned.
 - `actions/expression-dataflow` now reads the subject and alternatives of a shell `case` statement as match data. A bar between alternatives is no longer read as a pipeline, while commands in the selected branch and in substitutions are still followed.
+- `actions/expression-dataflow` now follows a here-string that a shell reads as its script, and one that fills the variables of `read`, `mapfile` or `readarray`, including input redirected to a loop.
+- `actions/expression-dataflow` judges the words of an exactly known bash array command as the simple command they make. Only the first word names the command, while shell, eval and trap operands still count.
+- `actions/expression-dataflow` no longer reads workflow inputs declared as `boolean` or `number` as free shell text when the workflow runs only for `workflow_dispatch` or `workflow_call`.
+- `actions/expression-dataflow` now reads array subscripts as arithmetic and follows `builtin eval`. It keeps a conservative report when unset elements, slices, explicit keys or associative arrays make array order uncertain, and reads a parenthesized assignment with trailing text as a scalar.
 
 ## [0.6.0] - 2026-12-24
 
