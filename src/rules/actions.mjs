@@ -1239,7 +1239,7 @@ function findSelfHostedRunnerNodes(node) {
 
 /** A comparison that keeps pull requests, or at least those from forks, out of a job. */
 const STRANGER_GUARD_RE =
-  /github\.event_name\s*==\s*'(?!pull_request(?:_target)?')[^']*'|(?<!!\s?)github\.event\.pull_request\.head\.repo\.(?:full_name\s*==\s*github\.repository(?![\w.])|fork\s*==\s*false\b)|(?:^|[^=!<>])!\s*github\.event\.pull_request\.head\.repo\.fork\b(?!\s*[=!])|github\.repository\s*==\s*github\.event\.pull_request\.head\.repo\.full_name\b/i;
+  /github\.event_name\s*==\s*'(?!pull_request(?:_target)?')[^']*'|github\.event\.schedule\s*==\s*'[^']+'|(?<!!\s?)github\.event\.pull_request\.head\.repo\.(?:full_name\s*==\s*github\.repository(?![\w.])|fork\s*==\s*false\b)|(?:^|[^=!<>])!\s*github\.event\.pull_request\.head\.repo\.fork\b(?!\s*[=!])|github\.repository\s*==\s*github\.event\.pull_request\.head\.repo\.full_name\b/i;
 
 /**
  * True when every way through the job's own `if` keeps strangers out for each of the triggers.
