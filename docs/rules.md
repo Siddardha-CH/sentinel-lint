@@ -1617,6 +1617,39 @@ protect downloads from on-path tampering.
 Localhost and IPv4 and IPv6 loopback indexes stay clean. Finding messages omit
 URLs, which may contain credentials. Findings are capped at 100 per file.
 
+## supply-chain/pip-trusted-host
+
+- Severity: `error`
+- CWE: CWE-295
+- Files: `**/requirements*.txt`, `**/constraints*.txt`, `**/pip.conf`, `**/pip.ini`
+
+Reports nonempty `--trusted-host HOST` and `--trusted-host=HOST` options in
+requirements and constraints files, and `trusted-host` entries in pip configuration sections.
+Configuration keys are lowercased, underscores become hyphens and a leading
+`--` is removed, so `trusted_host` and `--trusted-host` are also recognized.
+These options let pip accept a package host without valid HTTPS certificate
+verification, allowing an attacker on the network path to replace packages.
+Remove the option, use HTTPS, and configure `cert` for a private certificate
+authority instead.
+
+```text
+# Finding in requirements.txt:
+--trusted-host packages.example.test
+# Clean:
+--index-url https://packages.example.test/simple
+demo==1.2.3
+```
+
+In `pip.conf` or `pip.ini`, `[global]` followed by `trusted-host = packages.example.test`
+is a finding. `cert = ca.pem` is clean. Requirements comments, quoted option
+values and continued lines are handled; pip configuration comments and indented
+multiline values are respected. A multiline trusted-host value produces one
+finding at its key. Findings point at the option or configuration key, omit host
+values, and are capped at 100 per file. pip ignores the option in a line that starts with a requirement, so that is clean.
+A shortened `--trusted` is not recognized. The rule does not resolve included files
+or environment variables, or infer which pip command will use a configuration
+section. Plain HTTP index URLs have a rule of their own.
+
 ## terraform/public-bucket-acl
 
 Severity: `critical` | CWE: CWE-732 | Applies to: `**/*.tf`
