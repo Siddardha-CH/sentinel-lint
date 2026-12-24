@@ -269,9 +269,10 @@ function requirementTokens(lines) {
     // pip joins the lines first. A comment behind some text also hides the lines joined to it, but a line that is
     // only a comment never goes on.
     const continued = line.endsWith('\\') && !/^\s*#/.test(line);
-    const end = continued ? line.length - 1 : line.length;
+    let end = line.length;
+    while (continued && line[end - 1] === '\\') end -= 1;
     for (let column = 0; column < end && !comment; column += 1) {
-      const char = line[column];
+      let char = line[column];
       if (quote === null && char === '#' && (column === 0 || /\s/.test(line[column - 1]))) {
         comment = true;
         break;
@@ -282,7 +283,12 @@ function requirementTokens(lines) {
         continue;
       }
       if (token === null) token = { value: '', line: row + 1, column: column + 1 };
-      if (char === quote) quote = null;
+      if (quote === null && char === '\\' && column + 1 < end) {
+        // Outside of quotes a backslash only keeps the character after it.
+        column += 1;
+        char = line[column];
+        token.value += char;
+      } else if (char === quote) quote = null;
       else if (quote === null && (char === '"' || char === "'")) quote = char;
       else token.value += char;
     }
@@ -314,7 +320,8 @@ function* pipConfigOptions(lines) {
       continue;
     }
     pending = null;
-    if (/^\s*\[[^\]]+\]\s*(?:[#;].*)?$/.test(line)) {
+    // ConfigParser ignores what stands behind the name of a section.
+    if (/^\s*\[[^\]]+\]/.test(line)) {
       inSection = true;
       continue;
     }

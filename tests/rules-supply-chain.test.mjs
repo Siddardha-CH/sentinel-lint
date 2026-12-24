@@ -493,3 +493,12 @@ test('a comment behind an option hides the lines joined to it, a line that is on
     assert.deepEqual(byRule(result, rule).map(({ file, line }) => [file, line]), [['requirements-ends.txt', 3], ['requirements-note.txt', 2]], rule);
   }
 });
+
+test('pip options are found behind escapes, several backslashes and a section header with text', async (t) => {
+  const result = await scanTree(t, {
+    'requirements-escape.txt': '--trusted-host\\=a.example.test\n',
+    'requirements-lines.txt': '\\\\\n--trusted-host a.example.test\n',
+    'pip.conf': '[global] note\ntrusted-host = a.example.test\n',
+  });
+  assert.deepEqual(byRule(result, PIP_RULE).map(({ file, line }) => [file, line]), [['pip.conf', 2], ['requirements-escape.txt', 1], ['requirements-lines.txt', 2]]);
+});
