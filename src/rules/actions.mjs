@@ -82,11 +82,10 @@ function scriptsOf(model) {
 
 /**
  * Untrusted expressions of one script, without those in harmless comments.
- * With "reaches", only those where the outsider has a say in the text that
- * comes out.
+ * Only those where the outsider has a say in the text that comes out.
  */
-function untrustedExpressions(node, scope, kind = 'untrusted') {
-  const found = describeScript(node, scope).filter((expression) => expression.described[kind]);
+function untrustedExpressions(node, scope) {
+  const found = describeScript(node, scope).filter((expression) => expression.described.reaches);
   if (found.length === 0) return found;
   node.lines ??= scriptLines(node.value);
   let cursor = 0;
@@ -114,7 +113,7 @@ const scriptInjection = defineRule({
     const findings = [];
     const seen = new Set();
     for (const { node, scope } of scriptsOf(model)) {
-      for (const found of untrustedExpressions(node, scope, 'reaches')) {
+      for (const found of untrustedExpressions(node, scope)) {
         const offset = scalarOffset(node, found.start);
         if (seen.has(offset)) continue;
         seen.add(offset);

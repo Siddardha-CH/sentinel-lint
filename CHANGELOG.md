@@ -10,6 +10,7 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 
 ### Fixed
 
+- `actions/env-file-injection` no longer reports an expression that reads untrusted input but can only be fixed text, true or false. Contributed by [@thecodeworm](https://github.com/thecodeworm) in [#139](https://github.com/draarivpatel-ui/sentinel-lint/pull/139).
 - The pip rules read a comment with a backslash at its end the way pip does: behind an option it also hides the next line, and a line that is only a comment does not. Found by [@thecodeworm](https://github.com/thecodeworm).
 
 ## [0.9.0] - 2026-12-24

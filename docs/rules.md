@@ -312,6 +312,9 @@ prints untrusted text to stdout. `${{ github.env }}`, `$env:GITHUB_ENV`,
 `%GITHUB_ENV%` and a `{ ... } >> file` group count as the file. Continuation lines, heredocs, CRLF input and
 multiline GitHub expressions are followed.
 
+An expression that can only be fixed text, true or false, such as
+`${{ inputs.beta && 'beta' || 'latest' }}`, is not reported.
+
 ## actions/self-hosted-runner-on-pr
 
 - Severity: warning
