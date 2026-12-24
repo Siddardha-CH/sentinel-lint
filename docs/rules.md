@@ -118,6 +118,9 @@ it as data, such as `jq`, `grep` or `python3 script.py`. It is reported for one
 that runs it, such as `python3` with no script or `ssh`, and for a program that
 sentinel-lint does not know.
 
+A pipe is followed the same way: `echo "$NAME" | python3` and a `while read` loop
+with `eval` behind a pipe are reported. An unknown program behind a pipe is not.
+
 In `(( ))`, `$(( ))` and `let`, bash also reads a bare `NAME` and runs a command
 in a subscript of its value. That is reported, unless a program made the value.
 

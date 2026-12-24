@@ -809,11 +809,12 @@ function attachFrameInputs(commands) {
       const redirection = inputRedirection(command, index, item);
       if (redirection !== null) inputs.push(redirection);
     }
-    if (inputs.length === 0) continue;
+    if (inputs.length === 0 && command.readsFrom === -1) continue;
     const closes = command.classification.frameOps.some((operation) => operation.op === 'close');
     const frame = command.closedSubshell ?? (closes ? command.frame : null);
     if (frame === null || frame === undefined) continue;
-    frame.inputs = [...(frame.inputs ?? []), ...inputs];
+    if (inputs.length > 0) frame.inputs = [...(frame.inputs ?? []), ...inputs];
+    if (command.readsFrom !== -1) frame.readsFrom = command.readsFrom;
   }
 }
 
@@ -3378,7 +3379,8 @@ const DATA_READERS = new Set([
   'gawk', 'grep', 'gzip', 'head', 'hexdump', 'iconv', 'jq', 'mapfile', 'mawk', 'md5sum', 'nl', 'od', 'paste', 'printf', 'read', 'readarray', 'rev', 'sed',
   'sha1sum', 'sha256sum', 'sha512sum', 'shasum', 'sort', 'tac', 'tail', 'tee', 'test', 'tr', 'true', 'unexpand', 'uniq', 'wc', 'xxd', 'yq',
 ]);
-const INTERPRETER_RE = /^(?:python[\d.]*|pypy[\d.]*|perl|ruby|node|nodejs|php|deno|bun|rscript|lua|osascript|tclsh|pwsh)$/;
+const INTERPRETER_RE = /^(?:python[\d.]*|pypy[\d.]*|perl|ruby|node|nodejs|php|deno|bun|rscript|lua|osascript|tclsh)$/;
+const READS_INPUT = new Set(['read', 'mapfile', 'readarray', 'tee']);
 const INPUT_RUNNERS = new Set(['at', 'batch', 'crontab', 'ssh']);
 const SHELL_CARRIERS = new Set(['xargs', 'parallel', 'docker', 'podman', 'kubectl', 'chroot', 'nsenter', 'su']);
 
@@ -3387,13 +3389,20 @@ function inputRole(words, { commandName, baseName, effectiveIndex }) {
   if (commandName === null) return null;
   // A shell and `source` are followed on their own.
   if (POSIX_SHELLS.has(baseName) || commandName === 'source' || commandName === '.' || commandName === 'eval') return 'data';
-  const operands = words.slice(effectiveIndex + 1);
+  let operands = words.slice(effectiveIndex + 1);
+  if (/^(?:deno|bun)$/.test(baseName) && staticWordText(operands[0]) === 'run') operands = operands.slice(1);
   const texts = operands.map(staticWordText);
+  // `env -S 'bash -x'` hides the program in one word.
+  if (words.slice(0, effectiveIndex + 1).some((word) => /^(?:-[A-Za-z]*S|--split-string)/.test(staticWordText(word) ?? ''))) return null;
   if (INTERPRETER_RE.test(baseName)) {
     for (const [index, text] of texts.entries()) {
       if (text === '-' || INPUT_FILES.has(text) || fdFileNumber(text) !== null || namesUnknownFd(operands[index])) return 'code';
       if (text === null) return null;
-      if (/^(?:-[A-Za-z]*[cemprE]|--(?:eval|print|execute))$/.test(text) || !text.startsWith('-')) return 'data';
+      if (/^(?:-[A-Za-z]*[cemprE]|--(?:eval|print|execute))$/.test(text)) {
+        // A script on the command line can run what it reads.
+        return texts.slice(index + 1).some((code) => code === null || /eval|exec|system|popen|spawn|subprocess|child_process/i.test(code)) ? null : 'data';
+      }
+      if (!text.startsWith('-')) return 'data';
     }
     return 'code';
   }
@@ -3403,16 +3412,20 @@ function inputRole(words, { commandName, baseName, effectiveIndex }) {
   if (baseName === 'gh') return /^(?:api|issue|pr|release|gist)$/.test(texts[0] ?? '') ? 'data' : null;
   if (baseName === 'curl') return texts.some((text) => text === null || /^(?:-[A-Za-z]*K|--config)/.test(text)) ? null : 'data';
   if (!DATA_READERS.has(baseName)) return null;
+  if (/^[jy]q$/.test(baseName) && texts.some((text) => text === '-f' || text === '--from-file') && texts.some((text) => INPUT_FILES.has(text))) return null;
   // A program for awk or sed can come from the input, and it can start commands.
-  if (/^(?:[gm]?awk|sed)$/.test(baseName) && texts.some((text) => text === null || /^(?:-[A-Za-z]*f|--file)/.test(text) || (baseName !== 'sed' && /system|[|]|getline/.test(text)) || (baseName === 'sed' && /(?:^|[;/|\d\s])e(?:$|[;\s])/.test(text)))) return null;
+  if (/^(?:[gm]?awk|sed)$/.test(baseName) && texts.some((text) => text === null || /^(?:-[A-Za-z]*f|--file)/.test(text) || (baseName !== 'sed' && /system|[|]|getline|>\s*"/.test(text)) || (baseName === 'sed' && /(?:^|[;/|\d\s])(?:e(?:$|[;\s])|w\s+\S)/.test(text)))) return null;
   return 'data';
 }
 
-/** True when a function of this script reads input and also runs text. */
-function functionsRunInput(commands) {
-  const inside = commands.filter((command) => command.inFunctionBody).flatMap((command) => command.classification.candidates);
-  const runs = inside.some(({ commandName, baseName }) => commandName === null || commandName === 'eval' || commandName === 'source' || commandName === '.' || POSIX_SHELLS.has(baseName) || INTERPRETER_RE.test(baseName) || INPUT_RUNNERS.has(baseName) || SHELL_CARRIERS.has(baseName));
-  return runs && inside.some(({ commandName, baseName }) => commandName === null || POSIX_SHELLS.has(baseName) || INTERPRETER_RE.test(baseName) || INPUT_RUNNERS.has(baseName) || SHELL_CARRIERS.has(baseName) || DATA_READERS.has(baseName));
+/** True when a function of this script runs text, so that input of the function can reach it. */
+function functionsRunInput(commands, depth = 0) {
+  const runs = ({ commandName, baseName }) => commandName === null || /^(?:eval|source|\.)$/.test(commandName) ||
+    POSIX_SHELLS.has(baseName) || INTERPRETER_RE.test(baseName) || INPUT_RUNNERS.has(baseName) || SHELL_CARRIERS.has(baseName);
+  return commands.some((command) => (depth > 0 || command.inFunctionBody) && (
+    command.classification.candidates.some(runs) ||
+    (depth < 4 && command.some((item) => item.word?.parts.some((part) => part.kind === 'substitution' && part.arithmetic !== true && functionsRunInput(splitSimpleCommands(part.tokens), depth + 1))))
+  ));
 }
 
 /** The attacker text behind an operand such as /dev/fd/3. */
@@ -3494,6 +3507,13 @@ function teeTargets(words, commandIndex) {
 /** Remember what a command such as `cat input > file` or `tee file` put into a file. */
 function noteFileWrite(command, words, inputUse, state) {
   const { candidates, identityCertain } = command.classification;
+  const copy = candidates.find(({ baseName }) => /^(?:cp|mv|ln|install)$/.test(baseName));
+  if (copy !== undefined) {
+    const files = words.slice(copy.effectiveIndex + 1).map(fileKey).filter((text) => !text.startsWith('-'));
+    const use = files.length === 2 ? state.getFile(files[0]) : null;
+    if (use !== null && use !== undefined) state.setFile(files[1], use);
+    return;
+  }
   const candidate = candidates.find(({ baseName }) => INPUT_COPIES.has(baseName) || DATA_READERS.has(baseName));
   if (candidate === undefined || QUIET_COMMANDS.has(candidate.baseName) || DIGEST_COMMANDS.has(candidate.baseName)) return;
   const copies = candidate.baseName === 'cat' && catCopiesStdin(words, candidate.effectiveIndex);
@@ -3554,6 +3574,13 @@ function scriptSource(command, words, tokens, context) {
   const [start, end] = readsFrom === -1 ? [pipedFrom.start, pipedFrom.end] : [readsFrom + 1, groupEnd(tokens, readsFrom)];
   if (!chargeAnalysisWork(context, Math.max(1, end - start))) return null;
   return { tokens: tokens.slice(start, end), consumer: runner.commandName };
+}
+
+/** The attacker text that a pipe or `< <(...)` brings to the standard input, or null. */
+function streamedUse(tokens, start, end, state, context) {
+  if (!chargeAnalysisWork(context, Math.max(1, end - start))) return null;
+  const { found } = outputTaint({ tokens: tokens.slice(start, end) }, state, context, 0);
+  return useRank(found) === 3 ? found : null;
 }
 
 /** Report attacker text in the output of commands that a shell runs. */
@@ -3887,8 +3914,13 @@ function analyzeTokens(tokens, state, events, outerContext) {
       : state;
     const preCommandState = new PreCommandState(visible);
     const keep = (name) => preCommandState.keep(name);
+    const opens = classification.frameOps.some((operation) => operation.op === 'open');
     for (let frame = command.frame ?? null; frame !== null; frame = frame.parent ?? null) {
-      if (frame.inputs !== undefined && frame.inputUsesByFd === undefined) frame.inputUsesByFd = inputUsesForRedirections(frame.inputs, preCommandState, context);
+      if (frame.inputUsesByFd !== undefined) break;
+      frame.inputUsesByFd = new Map();
+      if (opens && command.pipedFrom !== null) frame.inputUsesByFd.set(0, streamedUse(tokens, command.pipedFrom.start, command.pipedFrom.end, preCommandState, context));
+      if (frame.readsFrom !== undefined) frame.inputUsesByFd.set(0, streamedUse(tokens, frame.readsFrom + 1, groupEnd(tokens, frame.readsFrom), preCommandState, context));
+      if (frame.inputs !== undefined) mergeInputUses(frame.inputUsesByFd, inputUsesForRedirections(frame.inputs, preCommandState, context));
     }
     const candidates = classification.candidates;
     const commandWordIndexes = new Set(candidates.map((candidate) => candidate.effectiveIndex));
@@ -3940,7 +3972,15 @@ function analyzeTokens(tokens, state, events, outerContext) {
     for (let frame = command.frame ?? null; frame !== null && frame !== undefined; frame = frame.parent ?? null) frames.unshift(frame);
     for (const frame of frames) mergeInputUses(fdInputs, frame.inputUsesByFd);
     // A pipe takes the place of the standard input from outside.
-    if (command.pipedFrom !== null) fdInputs.set(0, null);
+    // The commands in front of the pipe still have it.
+    context.fdInputs = new Map(fdInputs);
+    const script = scriptSource(command, words, tokens, context);
+    if (script !== null) reportOutput(script, preCommandState, events, context, script.consumer);
+    if (command.pipedFrom !== null || command.readsFrom !== -1) {
+      const reads = candidates.some((candidate) => READS_INPUT.has(candidate.commandName) || inputRole(words, candidate) === 'code' || outputFileTarget(command) !== null || context.functionsRunInput);
+      const [start, end] = command.readsFrom === -1 ? [command.pipedFrom.start, command.pipedFrom.end] : [command.readsFrom + 1, groupEnd(tokens, command.readsFrom)];
+      fdInputs.set(0, reads ? streamedUse(tokens, start, end, preCommandState, context) : null);
+    }
     mergeInputUses(fdInputs, directInputUses);
     const bareExec = bareExecCommand(words, classification);
     if (bareExec) {
@@ -3965,8 +4005,6 @@ function analyzeTokens(tokens, state, events, outerContext) {
     context.stdinInputUse = stdinInputUse;
     noteFileWrite(command, words, stdinInputUse, state);
 
-    const script = scriptSource(command, words, tokens, context);
-    if (script !== null) reportOutput(script, preCommandState, events, context, script.consumer);
     for (const candidate of candidates) {
       const source = shellInputSource(words, candidate);
       if (source === null) continue;
@@ -3978,7 +4016,8 @@ function analyzeTokens(tokens, state, events, outerContext) {
     // known to read it as data is reported, as it can run the text.
     const callsFunction = candidates.some(({ commandName }) => functions.has(commandName) || context.functionNames.has(commandName));
     const roleOf = (candidate) => (functions.has(candidate.commandName) || context.functionNames.has(candidate.commandName) ? (context.functionsRunInput ? 'code' : 'data') : inputRole(words, candidate));
-    const unsafeReader = candidates.map((candidate) => ({ role: roleOf(candidate), name: candidate.commandName })).sort((left, right) => (left.role === 'code' ? -1 : right.role === 'code' ? 1 : 0)).find(({ role }) => role !== 'data');
+    const unnamed = candidates.length === 0 && words.length > 0 && !bareExec && classification.assignmentOnly !== true && classification.frameOps.length === 0;
+    const unsafeReader = unnamed ? { role: null, name: null } : candidates.map((candidate) => ({ role: roleOf(candidate), name: candidate.commandName })).sort((left, right) => (left.role === 'code' ? -1 : right.role === 'code' ? 1 : 0)).find(({ role }) => role !== 'data');
     if (unsafeReader !== undefined && !directInputUses.has(0)) {
       const redirected = fdDuplications(command).some(({ targetFd }) => targetFd === 0);
       const use = strongerUse(operandFdUse(words, inputAtFd), callsFunction ? strongestFdUse(fdInputs) : stdinInputUse);

@@ -3246,6 +3246,11 @@ test('regression: input of a program that can run it is reported', () => {
     'awk -f - data.txt <<< "$TAINTED"',
     'tee run.sh <<< "$TAINTED"\nbash run.sh',
     'tr a b <<< "$TAINTED" > "$FILE"\nbash "$FILE"',
+    'tee a.sh <<< "$TAINTED"\ncp a.sh b.sh\nbash b.sh',
+    'python3 -c "import sys; eval(sys.stdin.read())" <<< "$TAINTED"',
+    'deno run - <<< "$TAINTED"',
+    'env -S bash <<< "$TAINTED"',
+    'g() { eval "$(cat)"; }\ng <<< "$TAINTED"',
   ]) assert.equal(events(script).length, 1, script);
 });
 
@@ -3262,5 +3267,28 @@ test('input that a program only reads as data stays quiet', () => {
     'say() { read V; echo "$V"; }\nsay <<< "$TAINTED"',
     'while read -r L; do echo "echo ok" | bash; done <<< "$TAINTED"',
     'exec 3<<< "$TAINTED"\nexec 3<&-\nbash script.sh',
+  ]) assert.deepEqual(events(script), [], script);
+});
+
+test('text in a pipe or a process substitution is followed into what runs it', () => {
+  for (const script of [
+    'cat <<< "$TAINTED" | python3',
+    'echo "$TAINTED" | node',
+    'echo "$TAINTED" | ssh host bash',
+    "printf '%s' \"$TAINTED\" | xargs -I{} sh -c '{}'",
+    'echo "$TAINTED" | while read -r L; do eval "$L"; done',
+    'while read -r L; do eval "$L"; done < <(echo "$TAINTED")',
+    'python3 < <(cat <<< "$TAINTED")',
+    'echo "$TAINTED" | tee run.sh > /dev/null\nbash run.sh',
+    "bash -c 'cat | bash' <<< \"$TAINTED\"",
+  ]) assert.equal(events(script).length, 1, script);
+  for (const script of [
+    'echo "$TAINTED" | jq -R .',
+    'echo "$TAINTED" | python3 check.py',
+    'echo "$TAINTED" | some-unknown-tool',
+    'echo "$TAINTED" | while read -r L; do echo "$L"; done',
+    'while read -r L; do echo "$L"; done < <(echo "$TAINTED")',
+    'echo "$TAINTED" | tee title.txt\nwc -c title.txt',
+    'echo "$TAINTED" | wc -c | python3',
   ]) assert.deepEqual(events(script), [], script);
 });
