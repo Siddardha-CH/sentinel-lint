@@ -623,9 +623,18 @@ const tlsRejectUnauthorizedFalse = defineRule({
   },
 });
 
-// A subprocess call up to its bracket, any other bracket, or shell=True.
+// One pass over a Python file: its subprocess imports, every call opening,
+// any other bracket, or shell=True. Import names are read from the masked
+// text, so an import in a comment or string does not count, and a bracketed
+// import may run over several lines. An import from another module is
+// consumed whole so its names are never read as a plain `import`, and
+// `def run(cmd, shell=True)` declares a function and calls nothing.
 const PYTHON_CALL_PART_RE =
-  /(?<![\w.])subprocess\s*\.\s*(?:run|Popen|call|check_call|check_output)\s*\(|[()]|(?<![\w.])shell\s*=\s*True\b/g;
+  /(?<![\w.])(?:from\s+subprocess\s+import\s+(?:\((?<fromBracket>[^()]*)\)|(?<fromLine>(?:[^\n;\\]|\\(?:\r?\n|.))*))|from\s+(?:[A-Za-z_][\w.]*|\.+[A-Za-z_][\w.]*|\.+)\s+import\s+(?:\([^()]*\)|(?:[^\n;\\]|\\(?:\r?\n|.))*)|import\s+(?<imports>(?:[^\n;\\]|\\(?:\r?\n|.))*)|def\s+[A-Za-z_]\w*\s*\(|(?<name>[A-Za-z_]\w*)\s*(?:\.\s*(?<attribute>[A-Za-z_]\w*)\s*)?\()|[()]|(?<![\w.])shell\s*=\s*True\b/g;
+
+const SUBPROCESS_FUNCTIONS = new Set(['run', 'Popen', 'call', 'check_call', 'check_output']);
+const PYTHON_IMPORT_NAME_RE = /^([A-Za-z_]\w*|\*)(?:\s+as\s+([A-Za-z_]\w*))?$/;
+const PYTHON_MODULE_NAME_RE = /^([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)(?:\s+as\s+([A-Za-z_]\w*))?$/;
 
 /**
  * Blank out Python comments and string literal contents while preserving
@@ -683,15 +692,53 @@ function maskPythonSource(text) {
 
 /** Where a subprocess call starts that has shell=True as an argument of its own, not of a call inside it. */
 function shellTrueCalls(masked) {
-  const calls = new Set();
+  // `subprocess.run(...)` is reported with or without its import, as before.
+  const moduleNames = new Set(['subprocess']);
+  const functionNames = new Set();
+  const candidates = new Map();
   const open = [];
-  for (const { 0: part, index } of masked.matchAll(PYTHON_CALL_PART_RE)) {
-    if (part === ')') open.pop();
-    else if (part === '(') open.push(-1);
-    else if (part.endsWith('(')) open.push(index);
-    else if ((open.at(-1) ?? -1) !== -1) calls.add(open.at(-1));
+  for (const match of masked.matchAll(PYTHON_CALL_PART_RE)) {
+    const { fromBracket, fromLine, imports, name, attribute } = match.groups;
+    if (fromBracket !== undefined || fromLine !== undefined) {
+      for (const entry of (fromBracket ?? fromLine).replace(/\\\r?\n/g, ' ').split(',')) {
+        const imported = PYTHON_IMPORT_NAME_RE.exec(entry.trim());
+        if (!imported) continue;
+        if (imported[1] === '*') {
+          for (const fn of SUBPROCESS_FUNCTIONS) functionNames.add(fn);
+        } else if (SUBPROCESS_FUNCTIONS.has(imported[1])) {
+          functionNames.add(imported[2] ?? imported[1]);
+        }
+      }
+    } else if (imports !== undefined) {
+      for (const entry of imports.replace(/\\\r?\n/g, ' ').split(',')) {
+        const imported = PYTHON_MODULE_NAME_RE.exec(entry.trim());
+        if (!imported) continue;
+        const module = imported[1].replace(/\s+/g, '');
+        if (module === 'subprocess') moduleNames.add(imported[2] ?? 'subprocess');
+        else if (!imported[2] && module.startsWith('subprocess.')) moduleNames.add('subprocess');
+      }
+    } else if (name !== undefined) {
+      open.push({ index: match.index, name, attribute });
+    } else if (match[0].endsWith('(')) {
+      open.push(null);
+    } else if (match[0] === ')') {
+      open.pop();
+    } else if (match[0].startsWith('shell')) {
+      // shell=True belongs to the innermost open call, if there is one. The
+      // call is only a candidate until the imports of the whole file are
+      // known, which they are once this single pass ends.
+      const call = open.at(-1);
+      if (call) candidates.set(call.index, call);
+    }
   }
-  return [...calls].sort((left, right) => left - right);
+  return [...candidates.values()]
+    .filter(({ name, attribute }) =>
+      attribute === undefined
+        ? functionNames.has(name)
+        : moduleNames.has(name) && SUBPROCESS_FUNCTIONS.has(attribute)
+    )
+    .map(({ index }) => index)
+    .sort((left, right) => left - right);
 }
 
 const pythonSubprocessShellTrue = defineRule({
@@ -724,6 +771,182 @@ const pythonSubprocessShellTrue = defineRule({
   },
 });
 
+// Import statements, function definitions and calls, read from masked text. A
+// definition is consumed so that its name is never read as a call.
+const PYTHON_IMPORT_OR_CALL_RE =
+  /(?<![\w.])(?:from\s+(?<module>[\w.]+)\s+import\s+(?:\((?<bracket>[^()]*)\)|(?<names>(?:[^\n;\\]|\\(?:\r?\n|.))*))|import\s+(?<modules>(?:[^\n;\\]|\\(?:\r?\n|.))*)|def\s+\w+|(?<name>[A-Za-z_]\w*)\s*(?:\.\s*(?<attribute>[A-Za-z_]\w*)\s*)?\()/g;
+
+/** Where tempfile.mktemp is called, through the module or an imported name. */
+function mktempCalls(masked) {
+  // `tempfile.mktemp(...)` is reported with or without its import.
+  const moduleNames = new Set(['tempfile']);
+  const functionNames = new Set();
+  const calls = [];
+  for (const match of masked.matchAll(PYTHON_IMPORT_OR_CALL_RE)) {
+    const { module, bracket, names, modules, name, attribute } = match.groups;
+    if (name !== undefined) {
+      if (attribute === undefined || attribute === 'mktemp') {
+        calls.push({ index: match.index, name, attribute });
+      }
+      continue;
+    }
+    if (module !== undefined && module !== 'tempfile') continue;
+    const entries = (bracket ?? names ?? modules ?? '').replace(/\\\r?\n/g, ' ').split(',');
+    for (const entry of entries) {
+      const imported = PYTHON_IMPORT_NAME_RE.exec(entry.trim());
+      if (!imported) continue;
+      const [, original, alias] = imported;
+      if (module === undefined) {
+        if (original === 'tempfile') moduleNames.add(alias ?? original);
+      } else if (original === '*') {
+        functionNames.add('mktemp');
+      } else if (original === 'mktemp') {
+        functionNames.add(alias ?? original);
+      }
+    }
+  }
+  return calls
+    .filter(({ name, attribute }) =>
+      attribute === undefined ? functionNames.has(name) : moduleNames.has(name)
+    )
+    .map(({ index }) => index);
+}
+
+const pythonTempfileMktemp = defineRule({
+  id: 'repo/python-tempfile-mktemp',
+  title: 'Python tempfile.mktemp race condition',
+  category: 'repo',
+  severity: 'warning',
+  cwe: 'CWE-377',
+  docsUrl: DOCS + 'repopython-tempfile-mktemp',
+  rationale:
+    'tempfile.mktemp returns a file name without creating the file. Before the program opens that name, another local user can create a file or a symbolic link there and redirect the write or read what is written.',
+  fix: 'Use tempfile.NamedTemporaryFile or tempfile.mkstemp, which create the file when they choose its name.',
+  appliesTo: ['**/*.py'],
+  check(ctx) {
+    const findings = [];
+    for (const start of mktempCalls(maskPythonSource(ctx.text))) {
+      if (findings.length >= MAX_TOKENS_PER_FILE) {
+        reportFindingLimit(ctx, MAX_TOKENS_PER_FILE);
+        break;
+      }
+      const { line, column } = positionAt(ctx.text, start);
+      findings.push({
+        line,
+        column,
+        message:
+          'tempfile.mktemp returns a name without creating the file, so another user can claim it first. Use tempfile.NamedTemporaryFile or tempfile.mkstemp.',
+      });
+    }
+    return findings;
+  },
+});
+
+// Imports, function definitions, calls, every other bracket and debug=True,
+// read from masked text. A definition is consumed so that its name is never
+// read as a call.
+const FLASK_PART_RE =
+  /(?<![\w.])(?:from\b\s*(?<module>[\w.]+)\s+import\s+(?:\((?<bracket>[^()]*)\)|(?<names>(?:[^\n;\\]|\\(?:\r?\n|.))*))|import\s+(?<modules>(?:[^\n;\\]|\\(?:\r?\n|.))*)|def\s+\w+|(?<callee>[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*){0,9})\s*\()|(?<chainedRun>\.\s*run\s*\()|[()]|(?<![\w.])(?<debug>debug\s*=\s*True)\b/g;
+const PYTHON_TARGET_RE = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/;
+
+/** The names that `app = `, `app: Flask = ` or `(app := ` in front of `index` assign to. */
+function assignedNames(masked, index) {
+  const before = masked.slice(Math.max(0, index - 200), index);
+  const start = Math.max(...['\n', ';', '('].map((char) => before.lastIndexOf(char)));
+  const parts = before.slice(start + 1).split('=');
+  if (parts.length < 2 || parts.pop().trim() !== '') return [];
+  // f(app=Flask(...)) names a parameter.
+  if (before[start] === '(' && !parts[0].trimEnd().endsWith(':')) return [];
+  const names = parts.map((part) => part.replace(/:.*$/, '').trim());
+  return names.every((name) => PYTHON_TARGET_RE.test(name)) ? names : [];
+}
+
+/** Where run is called with debug=True on a Flask(...) object or a name assigned from one. */
+function flaskDebugCalls(masked) {
+  const moduleNames = new Set();
+  const classNames = new Set();
+  const created = [];
+  const runs = new Set();
+  const open = [];
+  let closed = null;
+  let closedEnd = 0;
+  for (const match of masked.matchAll(FLASK_PART_RE)) {
+    const { module, bracket, names, modules, callee, chainedRun, debug } = match.groups;
+    if (module !== undefined || modules !== undefined) {
+      if (module !== undefined && module !== 'flask') continue;
+      for (const entry of (bracket ?? names ?? modules).replace(/\\\r?\n/g, ' ').split(',')) {
+        const imported = PYTHON_IMPORT_NAME_RE.exec(entry.trim());
+        if (!imported) continue;
+        const [, original, alias] = imported;
+        if (module === undefined) {
+          if (original === 'flask') moduleNames.add(alias ?? original);
+        } else if (original === 'Flask' || original === '*') {
+          classNames.add(alias ?? 'Flask');
+        }
+      }
+    } else if (callee !== undefined) {
+      const path = callee.replace(/\s+/g, '');
+      const call = { index: match.index, path };
+      if (path.endsWith('.run')) call.receiver = path.slice(0, -'.run'.length);
+      else created.push(call);
+      open.push(call);
+    } else if (chainedRun !== undefined) {
+      const isChained = closed !== null && masked.slice(closedEnd, match.index).trim() === '';
+      open.push(isChained ? { index: closed.index, chainedTo: closed } : null);
+      closed = null; // the text behind it is read once
+    } else if (match[0] === '(') {
+      open.push(null);
+    } else if (match[0] === ')') {
+      closed = open.pop() ?? null;
+      closedEnd = match.index + 1;
+    } else if (debug !== undefined) {
+      const call = open.at(-1);
+      if (call) runs.add(call);
+    }
+  }
+
+  // The imports of the whole file are known only now.
+  const isFlask = ({ path = '' }) => {
+    const dot = path.lastIndexOf('.');
+    return dot === -1 ? classNames.has(path) : path.slice(dot) === '.Flask' && moduleNames.has(path.slice(0, dot));
+  };
+  const appNames = new Set(created.filter(isFlask).flatMap(({ index }) => assignedNames(masked, index)));
+  return [...runs]
+    .filter(({ receiver, chainedTo }) => (chainedTo ? isFlask(chainedTo) : appNames.has(receiver)))
+    .map(({ index }) => index)
+    .sort((left, right) => left - right);
+}
+
+const pythonFlaskDebugTrue = defineRule({
+  id: 'repo/python-flask-debug-true',
+  title: 'Flask app started with debug=True',
+  category: 'repo',
+  severity: 'warning',
+  cwe: 'CWE-489',
+  docsUrl: DOCS + 'repopython-flask-debug-true',
+  rationale:
+    'With debug=True, Flask starts the Werkzeug debugger. Its console runs Python code from the browser, protected only by a PIN, so anyone who reaches an exposed server may be able to run code on it.',
+  fix: 'Remove debug=True. Use flask run --debug on your own machine, and a production server such as gunicorn for deployments.',
+  appliesTo: ['**/*.py'],
+  check(ctx) {
+    const findings = [];
+    for (const start of flaskDebugCalls(maskPythonSource(ctx.text))) {
+      if (findings.length >= MAX_TOKENS_PER_FILE) {
+        reportFindingLimit(ctx, MAX_TOKENS_PER_FILE);
+        break;
+      }
+      const { line, column } = positionAt(ctx.text, start);
+      findings.push({
+        line,
+        column,
+        message:
+          'This Flask app runs with debug=True, which starts a debugger that can run code from the browser. Remove it and use flask run --debug on your own machine.',
+      });
+    }
+    return findings;
+  },
+});
+
 export const repoRules = Object.freeze([
   hardcodedToken,
   dangerousEval,
@@ -733,4 +956,6 @@ export const repoRules = Object.freeze([
   committedDotenv,
   tlsRejectUnauthorizedFalse,
   pythonSubprocessShellTrue,
+  pythonTempfileMktemp,
+  pythonFlaskDebugTrue,
 ]);
