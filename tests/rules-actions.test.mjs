@@ -130,6 +130,62 @@ test('actions/script-injection handles CRLF workflow line endings', async (t) =>
   assert.equal(byRule(result, 'actions/script-injection').length, 1);
 });
 
+const FIXED_TEXT = [
+  "npm publish ${{ inputs.beta && '--tag beta' || '' }}",
+  "cargo ${{ inputs.platform == 'win' && 'xwin build' || 'build' }}",
+  "echo ${{ inputs.platform == 'win' }}",
+  "echo ${{ !inputs.beta }} ${{ contains(github.event.issue.title, 'x') }}",
+  "echo ${{ case(inputs.a == 'x', 'b', 'c') }}",
+  "echo # ${{ github.event.issue.body == 'x' }}",
+];
+
+const CAN_PRINT_INPUT = [
+  "${{ inputs.platform || 'x' }}",
+  "${{ inputs.beta || 'x' }}",
+  "${{ 'x' && inputs.beta }}",
+  "${{ format('{0}', inputs.beta) }}",
+  "${{ inputs.a == 'x' && inputs.b || '' }}",
+  "${{ (inputs.a || 'x') && inputs.b }}",
+  '${{ toJSON(github.event) }}',
+  '${{ join(github.event.commits.*.message) }}',
+  '${{ fromJSON(inputs.a).b }}',
+  '${{ fromJSON(toJSON(toJSON(github.event))) }}',
+  '${{ inputs[github.event.x] }}',
+  '${{ secrets[inputs.name] }}',
+  "${{ vars[format('{0}_URL', inputs.name)] }}",
+  '${{ env.TITLE }}',
+  "${{ case(inputs.a == 'x', inputs.b, '') }}",
+  "${{ case(inputs.a == 'x', github.event.comment, '').body }}",
+  '${{ inputs.a == }}',
+];
+
+function runStep(script) {
+  return workflow([
+    'jobs:',
+    '  b:',
+    '    steps:',
+    '      - env:',
+    '          TITLE: ${{ github.event.issue.title }}',
+    '          FLAG: ${{ github.event.issue.title == \'x\' }}',
+    '        run: |',
+    `          ${script}`,
+  ]);
+}
+
+for (const script of [...FIXED_TEXT, 'echo ${{ env.FLAG }}']) {
+  test(`actions/script-injection allows fixed text: ${script}`, async (t) => {
+    const result = await scanTree(t, runStep(script));
+    assert.equal(byRule(result, 'actions/script-injection').length, 0);
+  });
+}
+
+for (const expression of CAN_PRINT_INPUT) {
+  test(`actions/script-injection flags input that can come out: ${expression}`, async (t) => {
+    const result = await scanTree(t, runStep(`echo ${expression}`));
+    assert.equal(byRule(result, 'actions/script-injection').length, 1);
+  });
+}
+
 test('actions/unpinned-action flags a ref that is not commit pinned', async (t) => {
   const result = await scanTree(t, workflow(['jobs:', '  b:', '    steps:', '      - uses: tj-actions/changed-files@v40']));
   const findings = byRule(result, 'actions/unpinned-action');
@@ -841,4 +897,181 @@ test('actions/pull-request-target-checkout allows a trusted ref', async (t) => {
     ]),
   );
   assert.equal(byRule(result, 'actions/pull-request-target-checkout').length, 0);
+});
+
+test('actions/expression-dataflow still flags tainted data in arithmetic comparison operands', async (t) => {
+  for (const script of [
+    'if [[ $T -eq 1 ]]; then echo ok; fi',
+    'if [[ "${T}" -gt 5 ]]; then echo ok; fi',
+    'if [[ 1 -lt "$T" ]]; then echo ok; fi',
+  ]) {
+    const result = await scanTree(t, {
+      '.github/workflows/a.yml': `on: pull_request\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          T: \${{ github.head_ref }}\n        run: ${script}\n`,
+    });
+    assert.ok(byRule(result, 'actions/expression-dataflow').length >= 1, script);
+  }
+});
+
+test('actions/expression-dataflow accepts arithmetic on command output copies', async (t) => {
+  const result = await scanTree(t, {
+    '.github/workflows/a.yml': `on: pull_request\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          T: \${{ github.head_ref }}\n        run: |\n          COUNT=$(gh api repos/example --field q="$T" -q .size)\n          if [[ "$COUNT" -gt 0 ]]; then echo big; fi\n`,
+  });
+  assert.equal(byRule(result, 'actions/expression-dataflow').length, 0);
+});
+
+test('actions/expression-dataflow accepts tainted data in string comparisons inside [[ ]]', async (t) => {
+  for (const script of [
+    'if [[ "${T}" = "main" ]]; then echo ok; fi',
+    'if [[ ${T} == release-* ]]; then echo ok; fi',
+    'if [[ -n ${T} && ${T} != "x" ]]; then echo ok; fi',
+    'if [[ ${T} =~ ^fix ]]; then echo ok; fi',
+  ]) {
+    const result = await scanTree(t, {
+      '.github/workflows/a.yml': `on: pull_request\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          T: \${{ github.head_ref }}\n        run: ${script}\n`,
+    });
+    assert.equal(byRule(result, 'actions/expression-dataflow').length, 0, script);
+  }
+});
+
+test('actions/expression-dataflow flags dangerous sinks fed through non passthrough copies', async (t) => {
+  for (const script of [
+    'V=$(git log -1 --format=%B "$T")\neval "$V"',
+    'V=$(gh api repos/x -q .name --field q="$T")\nsh -c "$V"',
+    'V=$(jq -r .x <<< "$T")\n$V --run',
+  ]) {
+    const result = await scanTree(t, {
+      '.github/workflows/a.yml': `on: pull_request\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          T: \${{ github.head_ref }}\n        run: |\n          ${script.split('\n').join('\n          ')}\n`,
+    });
+    assert.ok(byRule(result, 'actions/expression-dataflow').length >= 1, script);
+  }
+});
+
+test('actions/expression-dataflow accepts data reads of command output copies', async (t) => {
+  const result = await scanTree(t, {
+    '.github/workflows/a.yml': `on: pull_request\npermissions: {}\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - env:\n          T: \${{ github.head_ref }}\n        run: |\n          V=$(gh api repos/example -q .id --field q="$T")\n          echo "got $V"\n`,
+  });
+  assert.equal(byRule(result, 'actions/expression-dataflow').length, 0);
+});
+
+test('actions/self-hosted-runner-on-pr flags scalar and array self-hosted runners on PR workflows', async (t) => {
+  const scalarResult = await scanTree(
+    t,
+    workflow(['on: pull_request', 'permissions: read-all', 'jobs:', '  build:', '    runs-on: self-hosted', '    steps:']),
+  );
+  const scalarFindings = byRule(scalarResult, 'actions/self-hosted-runner-on-pr');
+  assert.equal(scalarFindings.length, 1);
+  assert.equal(scalarFindings[0].line, 5);
+  assert.equal(scalarFindings[0].severity, 'warning');
+  assert.match(scalarFindings[0].message, /self-hosted/);
+
+  const arrayResult = await scanTree(
+    t,
+    workflow(['on:', '  pull_request_target:', 'permissions: read-all', 'jobs:', '  test:', '    runs-on: [linux, self-hosted, x64]', '    steps:']),
+  );
+  assert.equal(byRule(arrayResult, 'actions/self-hosted-runner-on-pr').length, 1);
+});
+
+test('actions/self-hosted-runner-on-pr skips jobs guarded on event_name or head repo, but not step-only ifs', async (t) => {
+  const byEventName = await scanTree(
+    t,
+    workflow([
+      'on: [push, pull_request]',
+      'permissions: read-all',
+      'jobs:',
+      '  deploy:',
+      "    if: github.event_name == 'push'",
+      '    runs-on: self-hosted',
+      '    steps:',
+    ]),
+  );
+  assert.equal(byRule(byEventName, 'actions/self-hosted-runner-on-pr').length, 0);
+
+  const byHeadRepo = await scanTree(
+    t,
+    workflow([
+      'on: pull_request',
+      'permissions: read-all',
+      'jobs:',
+      '  test:',
+      '    if: github.event.pull_request.head.repo.full_name == github.repository',
+      '    runs-on: self-hosted',
+      '    steps:',
+    ]),
+  );
+  assert.equal(byRule(byHeadRepo, 'actions/self-hosted-runner-on-pr').length, 0);
+
+  const stepIfOnly = await scanTree(
+    t,
+    workflow([
+      'on: pull_request',
+      'permissions: read-all',
+      'jobs:',
+      '  test:',
+      '    runs-on: self-hosted',
+      '    steps:',
+      "      - if: github.event_name == 'push'",
+      '        run: echo ok',
+    ]),
+  );
+  assert.equal(byRule(stepIfOnly, 'actions/self-hosted-runner-on-pr').length, 1);
+});
+
+test('actions/self-hosted-runner-on-pr flags label object runners and ignores non-PR or hosted near misses', async (t) => {
+  const objectResult = await scanTree(
+    t,
+    workflow(['on: [push, pull_request]', 'permissions: read-all', 'jobs:', '  test:', '    runs-on:', '      group: ci', '      labels: [self-hosted]', '    steps:']),
+  );
+  assert.equal(byRule(objectResult, 'actions/self-hosted-runner-on-pr').length, 1);
+
+  const pushOnly = await scanTree(
+    t,
+    workflow(['on: push', 'permissions: read-all', 'jobs:', '  deploy:', '    runs-on: self-hosted', '    steps:']),
+  );
+  assert.equal(byRule(pushOnly, 'actions/self-hosted-runner-on-pr').length, 0);
+
+  const hostedPr = await scanTree(
+    t,
+    workflow(['on: pull_request', 'permissions: read-all', 'jobs:', '  test:', '    runs-on: ubuntu-latest', '    # runs-on: self-hosted', '    steps:']),
+  );
+  assert.equal(byRule(hostedPr, 'actions/self-hosted-runner-on-pr').length, 0);
+
+  const lookalikeLabel = await scanTree(
+    t,
+    workflow(['on: pull_request', 'permissions: read-all', 'jobs:', '  test:', '    runs-on: [ubuntu-latest, custom-self-hosted]', '    steps:']),
+  );
+  assert.equal(byRule(lookalikeLabel, 'actions/self-hosted-runner-on-pr').length, 0);
+});
+
+test('actions/self-hosted-runner-on-pr reads what a job condition compares', async (t) => {
+  const scan = async (condition, events = 'push, pull_request') => {
+    const result = await scanTree(
+      t,
+      workflow([`on: [${events}]`, 'permissions: read-all', 'jobs:', '  test:', `    if: ${condition}`, '    runs-on: self-hosted', '    steps:']),
+    );
+    return byRule(result, 'actions/self-hosted-runner-on-pr').length;
+  };
+  for (const condition of [
+    "github.event_name != 'pull_request'",
+    "github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository",
+    '${{ !github.event.pull_request.head.repo.fork }}',
+    'github.event.pull_request.head.repo.fork == false',
+  ]) {
+    assert.equal(await scan(condition), 0, condition);
+  }
+  for (const condition of [
+    "github.event_name == 'pull_request'",
+    "${{ github.event_name == 'pull_request' }}",
+    "contains(github.event_name, 'pull')",
+    'github.event.pull_request.head.repo.full_name != github.repository',
+    "github.event_name == 'push' || github.actor == 'someone'",
+    'github.event.pull_request.head.repo.fork',
+    '${{ !github.event.pull_request.head.repo.fork == false }}',
+  ]) {
+    assert.equal(await scan(condition), 1, condition);
+  }
+  const notPullRequest = "github.event_name != 'pull_request'";
+  const both = 'pull_request, pull_request_target';
+  assert.equal(await scan(notPullRequest, 'pull_request_target'), 1);
+  assert.equal(await scan(notPullRequest, both), 1);
+  assert.equal(await scan(`${notPullRequest} && github.event_name != 'pull_request_target'`, both), 0);
 });

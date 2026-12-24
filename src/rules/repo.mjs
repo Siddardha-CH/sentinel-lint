@@ -8,79 +8,187 @@
 import { defineRule } from '../rule-api.mjs';
 import {
   findTokenMatches,
+  getMcpServers,
   isMcpConfigFile,
+  isObviousNonSecret,
   looksLikePlaceholderLine,
+  placeholderContext,
   positionAt,
+  reportFindingLimit,
+  tryParseJson,
 } from './helpers.mjs';
+import { collectMcpCredentials } from './mcp-credentials.mjs';
 
 const DOCS = 'docs/rules.md#';
 const JS_GLOBS = ['**/*.js', '**/*.mjs', '**/*.cjs', '**/*.jsx', '**/*.ts', '**/*.tsx'];
 const MARKUP_GLOBS = ['**/*.html', '**/*.htm', '**/*.vue', '**/*.svelte'];
 
+const REGEX_BEFORE = new Set(['(', ',', '=', ':', '[', '!', '&', '|', '?', '{', ';', '+', '-', '*', '%', '~', '^']);
+const REGEX_KEYWORD = /(?:^|[^\w$.])(?:return|typeof|case|in|of|delete|void|throw|new|else|do|await|yield)$/;
+
+const MAX_REGEX_LENGTH = 2000;
+
+/** True when a "/" at `start` can begin a regular expression literal. */
+function mayStartRegex(text, start) {
+  let previous = start - 1;
+  while (previous >= 0 && (text[previous] === ' ' || text[previous] === '\t')) previous -= 1;
+  const lineStart = previous < 0 || text[previous] === '\n';
+  // "a++ / 2" and "a-- / 2" are divisions.
+  if ((text[previous] === '+' || text[previous] === '-') && text[previous - 1] === text[previous]) return false;
+  return lineStart || REGEX_BEFORE.has(text[previous]) || REGEX_KEYWORD.test(text.slice(Math.max(0, previous - 11), previous + 1));
+}
+
+// Every character that ends a line comment, not only "\n". A break that is not
+// known here would hide the code after a comment.
+const JS_LINE_END = /[\n\r\u2028\u2029]/g;
+const PYTHON_LINE_END = /[\n\r]/g;
+
+function lineEndAfter(text, start, lineEnd) {
+  lineEnd.lastIndex = start;
+  return lineEnd.exec(text)?.index ?? text.length;
+}
+
+/**
+ * Find where the regular expression literals of a text end. The returned
+ * function takes the offset of a "/" and gives the offset after the closing
+ * one, or -1. Every line is read once from its end, so a line full of slashes
+ * that never close stays cheap. Offsets have to be asked for in order.
+ */
+function regexLiteralEnds(text) {
+  let from = 0;
+  let lineEnd = -1;
+  // For every offset: where a literal closes when it is read from there on,
+  // outside and inside of a character class.
+  let outside = null;
+  let inside = null;
+
+  function readLine(start) {
+    from = start;
+    lineEnd = lineEndAfter(text, start, JS_LINE_END);
+    const length = lineEnd - from;
+    outside = new Int32Array(length + 2).fill(-1);
+    inside = new Int32Array(length + 2).fill(-1);
+    for (let at = length - 1; at >= 0; at -= 1) {
+      const char = text[from + at];
+      const next = char === '\\' ? at + 2 : at + 1;
+      outside[at] = char === '/' ? from + at + 1 : char === '[' ? inside[next] : outside[next];
+      inside[at] = char === ']' ? outside[next] : inside[next];
+    }
+  }
+
+  return (start) => {
+    if (!mayStartRegex(text, start)) return -1;
+    if (start >= lineEnd) readLine(start);
+    const end = outside[start + 1 - from];
+    return end - start > MAX_REGEX_LENGTH ? -1 : end;
+  };
+}
+
 /**
  * Blank out JavaScript comments while preserving every character offset and
  * newline, so reported positions still match the original source. String
- * contents are preserved unless `strings` is true.
+ * contents are preserved unless `strings` is true. The code inside
+ * a template placeholder is code, and a quote inside a regular expression
+ * does not open a string.
  */
 export function maskJsSource(text, options = {}) {
   const maskStrings = options.strings === true;
-  const chars = text.split('');
+  const regexLiteralEnd = regexLiteralEnds(text);
+  const out = [];
+  let copied = 0;
+  // One entry per open template placeholder: its unclosed "{" count.
+  const placeholders = [];
   let index = 0;
+  // Where the last line that a quote does not close ends, per quote.
+  const openUntil = { '"': 0, "'": 0 };
 
-  while (index < chars.length) {
-    const char = chars[index];
-    const next = chars[index + 1];
+  function blank(from, to) {
+    if (to <= from) return;
+    out.push(text.slice(copied, from), text.slice(from, to).replace(/[^\n]/g, ' '));
+    copied = to;
+  }
 
-    if (char === '/' && next === '/') {
-      while (index < chars.length && chars[index] !== '\n') {
-        chars[index] = ' ';
-        index += 1;
-      }
-      continue;
-    }
-
-    if (char === '/' && next === '*') {
-      chars[index] = ' ';
-      chars[index + 1] = ' ';
-      index += 2;
-      while (index < chars.length && !(chars[index] === '*' && chars[index + 1] === '/')) {
-        if (chars[index] !== '\n') chars[index] = ' ';
-        index += 1;
-      }
-      if (index < chars.length) {
-        chars[index] = ' ';
-        chars[index + 1] = ' ';
+  /** Read template text up to the closing backtick or the next placeholder. */
+  function readTemplate() {
+    const start = index;
+    while (index < text.length) {
+      const char = text[index];
+      if (char === '\\') {
         index += 2;
+        continue;
       }
-      continue;
-    }
-
-    if (char === '"' || char === "'" || char === '`') {
-      const quote = char;
+      if (char === '`') break;
+      if (char === '$' && text[index + 1] === '{') {
+        if (maskStrings) blank(start, index);
+        index += 2;
+        placeholders.push(0);
+        return;
+      }
       index += 1;
-      while (index < chars.length) {
-        if (chars[index] === '\\') {
-          if (maskStrings && chars[index] !== '\n') chars[index] = ' ';
-          index += 1;
-          if (index < chars.length && maskStrings && chars[index] !== '\n') chars[index] = ' ';
-          index += 1;
-          continue;
-        }
-        if (chars[index] === quote) {
-          index += 1;
-          break;
-        }
-        if (quote !== '`' && chars[index] === '\n') break;
-        if (maskStrings && chars[index] !== '\n') chars[index] = ' ';
-        index += 1;
+    }
+    index = Math.min(index, text.length);
+    if (maskStrings) blank(start, index);
+    index += 1;
+  }
+
+  while (index < text.length) {
+    const char = text[index];
+
+    if (char === '/') {
+      const next = text[index + 1];
+      if (next === '/') {
+        const end = lineEndAfter(text, index, JS_LINE_END);
+        blank(index, end);
+        index = end;
+        continue;
       }
+      if (next === '*') {
+        const close = text.indexOf('*/', index + 2);
+        const end = close === -1 ? text.length : close + 2;
+        blank(index, end);
+        index = end;
+        continue;
+      }
+      const end = regexLiteralEnd(index);
+      if (end !== -1) {
+        if (maskStrings) blank(index + 1, end - 1);
+        index = end;
+        continue;
+      }
+    } else if ((char === '"' || char === "'") && index >= openUntil[char]) {
+      const start = index + 1;
+      index = start;
+      while (index < text.length && text[index] !== char && text[index] !== '\n' && text[index] !== '\r') index += text[index] === '\\' ? 2 : 1;
+      if (text[index] !== char) {
+        // No string stays open at the end of a line, so this is an apostrophe in JSX text.
+        openUntil[char] = index;
+        index = start;
+        continue;
+      }
+      if (maskStrings) blank(start, index);
+      index += 1;
       continue;
+    } else if (char === '`') {
+      index += 1;
+      readTemplate();
+      continue;
+    } else if (placeholders.length > 0 && char === '{') {
+      placeholders[placeholders.length - 1] += 1;
+    } else if (placeholders.length > 0 && char === '}') {
+      if (placeholders[placeholders.length - 1] === 0) {
+        placeholders.pop();
+        index += 1;
+        readTemplate();
+        continue;
+      }
+      placeholders[placeholders.length - 1] -= 1;
     }
 
     index += 1;
   }
 
-  return chars.join('');
+  out.push(text.slice(copied));
+  return out.join('');
 }
 
 /**
@@ -110,6 +218,15 @@ function isMarkupFile(file) {
   return /\.(?:html?|vue|svelte)$/i.test(file.name ?? '');
 }
 
+/** Values that mcp/plaintext-secret already reports. */
+function mcpCredentialValues(text) {
+  const parsed = tryParseJson(text);
+  if (!parsed.ok) return [];
+  return [...new Set(getMcpServers(parsed.root).flatMap((server) => collectMcpCredentials(server).map((entry) => entry.value)))];
+}
+
+const MAX_TOKENS_PER_FILE = 50;
+
 const hardcodedToken = defineRule({
   id: 'repo/hardcoded-token',
   title: 'Vendor credential pattern is committed to the repository',
@@ -120,17 +237,21 @@ const hardcodedToken = defineRule({
   rationale:
     'Credential shaped strings in tracked files are harvested by scanners and bots within minutes of a push. Git history keeps the value even after a later commit deletes it.',
   fix: 'Move the credential to a secret manager or CI secret, remove it from the file, and rotate it. Rewriting history is required if the repository is public.',
-  match: (file) => !isMcpConfigFile(file),
+  // The text behind a link is reported once, under its own name.
+  match: (file) => file.linkTarget === undefined,
   check(ctx) {
-    const lines = ctx.lines;
     const findings = [];
     const matches = findTokenMatches(ctx.text);
+    const reported = matches.length > 0 && isMcpConfigFile(ctx.file) ? mcpCredentialValues(ctx.text) : [];
 
     for (const match of matches) {
-      if (findings.length >= 50) break;
+      if (reported.some((value) => value.includes(match.value))) continue;
+      if (looksLikePlaceholderLine(placeholderContext(ctx.text, match.index, match.value.length))) continue;
+      if (findings.length >= MAX_TOKENS_PER_FILE) {
+        reportFindingLimit(ctx, MAX_TOKENS_PER_FILE);
+        break;
+      }
       const { line, column } = positionAt(ctx.text, match.index);
-      const lineText = lines[line - 1] ?? '';
-      if (looksLikePlaceholderLine(lineText)) continue;
       findings.push({
         line,
         column,
@@ -188,6 +309,24 @@ const dangerousEval = defineRule({
   },
 });
 
+// Match a single string or null at the start of the right-hand side, and the space behind it.
+const PLAIN_HTML_VALUE = /\s*(?:"(?:[^"\\\r\n\u2028\u2029]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\r\n\u2028\u2029]|\\(?:\r\n|[\s\S]))*'|`(?:[^`\\$]|\\[\s\S]|\$(?!\{))*`|null)(\s*)/y;
+const EXPRESSION_CONTINUATION = /(?:[.([`?=!<>+*/%&|^:-]|(?:in|instanceof|as|satisfies)\b)/y;
+
+function isPlainHtmlAssignment(text, start) {
+  PLAIN_HTML_VALUE.lastIndex = start;
+  const match = PLAIN_HTML_VALUE.exec(text);
+  if (match === null) return false;
+
+  const end = PLAIN_HTML_VALUE.lastIndex;
+  if (end === text.length || ';,)]}'.includes(text[end])) return true;
+  // A line break can terminate the assignment, unless the next token can
+  // extend the value, such as a binary operator or property access.
+  if (!/[\r\n\u2028\u2029]/.test(match[1])) return false;
+  EXPRESSION_CONTINUATION.lastIndex = end;
+  return !EXPRESSION_CONTINUATION.test(text);
+}
+
 const dangerousHtmlSink = defineRule({
   id: 'repo/dangerous-html-sink',
   title: 'Code writes untrusted data into an HTML sink',
@@ -200,27 +339,37 @@ const dangerousHtmlSink = defineRule({
   fix: 'Use textContent, a templating engine that escapes by default, or a maintained sanitizer such as DOMPurify before assigning HTML.',
   appliesTo: [...JS_GLOBS, ...MARKUP_GLOBS],
   check(ctx) {
+    const source = isMarkupFile(ctx.file) ? maskHtmlComments(ctx.text) : ctx.text;
     let masked;
     if (ctx.file.ext === '.vue' || ctx.file.ext === '.svelte') {
-      masked = maskJsSource(maskHtmlComments(ctx.text), { strings: true });
+      masked = maskJsSource(source, { strings: true });
     } else if (isMarkupFile(ctx.file)) {
-      masked = maskHtmlComments(ctx.text);
+      masked = source;
     } else {
-      masked = maskJsSource(ctx.text, { strings: true });
+      masked = maskJsSource(source, { strings: true });
     }
 
+    const assignment = { name: 'innerHTML or outerHTML assignment', regex: /\.(?:inner|outer)HTML\s*=/g };
     const sinks = [
       { name: 'dangerouslySetInnerHTML', regex: /\bdangerouslySetInnerHTML\b/g },
-      { name: 'innerHTML or outerHTML assignment', regex: /\.(?:inner|outer)HTML\s*=/g },
+      assignment,
       { name: 'document.write()', regex: /\bdocument\.write(?:ln)?\s*\(/g },
     ];
 
     const findings = [];
     const seen = new Set();
+    let assignmentSource;
     for (const sink of sinks) {
       sink.regex.lastIndex = 0;
       let match = sink.regex.exec(masked);
       while (match !== null) {
+        if (sink === assignment) {
+          assignmentSource ??= maskJsSource(source);
+          if (isPlainHtmlAssignment(assignmentSource, sink.regex.lastIndex)) {
+            match = sink.regex.exec(masked);
+            continue;
+          }
+        }
         if (!seen.has(match.index)) {
           seen.add(match.index);
           const { line, column } = positionAt(masked, match.index);
@@ -241,7 +390,7 @@ const dangerousHtmlSink = defineRule({
  * Return the text of the first argument of a call, starting at its opening
  * parenthesis. Quotes and nested parentheses are respected.
  */
-export function readCallArgument(text, openParenIndex) {
+export function readCallArgument(text, openParenIndex, onRead = () => {}) {
   const start = openParenIndex + 1;
   let depth = 0;
   let quote = null;
@@ -263,12 +412,19 @@ export function readCallArgument(text, openParenIndex) {
     if (char === '(') depth += 1;
     else if (char === ')') {
       depth -= 1;
-      if (depth === 0) return text.slice(start, index);
+      if (depth === 0) {
+        onRead(index - start);
+        return text.slice(start, index);
+      }
     }
   }
 
+  onRead(text.length - start);
   return text.slice(start, Math.min(text.length, start + 500));
 }
+
+// Calls can be nested, so reading every argument in full is quadratic.
+const MAX_ARGUMENT_CHARACTERS = 20_000_000;
 
 const childProcessInjection = defineRule({
   id: 'repo/child-process-injection',
@@ -288,9 +444,16 @@ const childProcessInjection = defineRule({
     const regex = /\b(?:exec|execSync)\s*\(/g;
     let match = regex.exec(masked);
 
+    let scanned = 0;
     while (match !== null) {
-      const openParen = masked.indexOf('(', match.index);
-      const argument = readCallArgument(masked, openParen);
+      const openParen = regex.lastIndex - 1;
+      if (scanned > MAX_ARGUMENT_CHARACTERS) {
+        ctx.diagnostic?.('call-scan-work-limit', `${ctx.path}: too many nested exec calls; later calls were not checked`);
+        break;
+      }
+      const argument = readCallArgument(masked, openParen, (length) => {
+        scanned += length;
+      });
       const hasInterpolatedTemplate = /`[^`]*\$\{/.test(argument);
       const hasConcatenation = /\+\s*[A-Za-z_$(`'"]/.test(argument);
       if (hasInterpolatedTemplate || hasConcatenation) {
@@ -309,6 +472,8 @@ const childProcessInjection = defineRule({
   },
 });
 
+const README_NAME_RE = /^readme(?:\.(?:md|markdown|mdown|mkd|rst|txt|adoc|asciidoc))?$/i;
+
 const missingSecurityPolicy = defineRule({
   id: 'repo/missing-security-policy',
   title: 'Repository has no SECURITY.md disclosure policy',
@@ -324,10 +489,10 @@ const missingSecurityPolicy = defineRule({
     const present = ctx.paths.some((filePath) => candidates.has(filePath.toLowerCase()));
     if (present) return [];
 
-    const readme = ctx.paths.find((filePath) => /^readme\.(?:md|markdown)$/i.test(filePath));
+    const readme = ctx.paths.find((filePath) => README_NAME_RE.test(filePath));
     return [
       {
-        file: readme ?? null,
+        file: readme ?? '.',
         line: 1,
         column: 1,
         message:
@@ -346,7 +511,8 @@ function isDotenvPlaceholder(rawValue) {
   if (quoted) {
     value = (quoted[1] ?? quoted[2]).trim();
   } else if (!value.startsWith('"') && !value.startsWith("'")) {
-    value = value.split('#', 1)[0].trim();
+    // As in a shell, a comment starts after a blank. Any other # is in the value.
+    value = value.split(/(?:^|\s)#/, 1)[0].trim();
   }
 
   if (value === '') return true;
@@ -357,6 +523,7 @@ function isDotenvPlaceholder(rawValue) {
   if (/^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$/.test(value)) {
     return true;
   }
+  if (isObviousNonSecret(value)) return true;
 
   return false;
 }
@@ -415,6 +582,556 @@ const committedDotenv = defineRule({
   },
 });
 
+const TLS_ENV_ROOT_RE = /(?<![\w$])process\s*\.\s*env\b/g;
+const TLS_ENV_ASSIGN_RE =
+  /\s*(?:\.\s*NODE_TLS_REJECT_UNAUTHORIZED|\[\s*(['"`])NODE_TLS_REJECT_UNAUTHORIZED\1\s*\])\s*=(?!=)\s*(?:'0'|"0"|`0`|0(?![\d.a-zA-Z_$]))/y;
+// A comma, a closing brace or a TypeScript cast has to follow, so union types, prose in templates and longer
+// expressions stay clean.
+const TLS_REJECT_PROP_RE = /(?<![\w.$])rejectUnauthorized\s*:\s*false(?=\s*(?:[,}]|as\s+(?:const|boolean)\b|satisfies\s))/g;
+const TLS_REJECT_QUOTED_RE = /(['"])(?: {18}|rejectUnauthorized)\1\s*:\s*false(?=\s*(?:[,}]|as\s+(?:const|boolean)\b|satisfies\s))/g;
+
+function previousNonSpaceChar(text, index) {
+  let at = index - 1;
+  while (at >= 0 && /\s/.test(text[at])) at -= 1;
+  return at >= 0 ? text[at] : '';
+}
+
+const tlsRejectUnauthorizedFalse = defineRule({
+  id: 'repo/tls-reject-unauthorized-false',
+  title: 'TLS certificate verification is disabled',
+  category: 'repo',
+  severity: 'error',
+  cwe: 'CWE-295',
+  docsUrl: DOCS + 'repotls-reject-unauthorized-false',
+  rationale:
+    'Setting NODE_TLS_REJECT_UNAUTHORIZED to 0 or rejectUnauthorized to false disables TLS certificate validation, allowing man-in-the-middle attackers to intercept or alter traffic with a forged or expired certificate.',
+  fix: 'Remove the override so TLS verification stays enabled. For internal or self-signed certificates, configure the trusted CA certificate via NODE_EXTRA_CA_CERTS or the ca TLS option instead.',
+  appliesTo: [...JS_GLOBS, ...MARKUP_GLOBS],
+  check(ctx) {
+    const component = ctx.file.ext === '.vue' || ctx.file.ext === '.svelte';
+    const noComments = component
+      ? maskJsSource(maskHtmlComments(ctx.text))
+      : isMarkupFile(ctx.file)
+        ? maskHtmlComments(ctx.text)
+        : maskJsSource(ctx.text);
+    const noStrings = component || !isMarkupFile(ctx.file)
+      ? maskJsSource(noComments, { strings: true })
+      : noComments;
+
+    const hits = [];
+    const seen = new Set();
+    const record = (index, message) => {
+      if (seen.has(index)) return;
+      seen.add(index);
+      hits.push({ index, message });
+    };
+
+    const envMessage =
+      'NODE_TLS_REJECT_UNAUTHORIZED is set to 0, disabling TLS certificate verification for the whole process. Remove it or pass the trusted CA with NODE_EXTRA_CA_CERTS.';
+    TLS_ENV_ROOT_RE.lastIndex = 0;
+    let match = TLS_ENV_ROOT_RE.exec(noStrings);
+    while (match !== null) {
+      TLS_ENV_ASSIGN_RE.lastIndex = match.index + match[0].length;
+      if (TLS_ENV_ASSIGN_RE.test(noComments)) record(match.index, envMessage);
+      match = TLS_ENV_ROOT_RE.exec(noStrings);
+    }
+
+    const propMessage =
+      'rejectUnauthorized is set to false, disabling TLS certificate verification. Keep it enabled and configure the trusted CA certificate with the ca option instead.';
+    for (const regex of [TLS_REJECT_PROP_RE, TLS_REJECT_QUOTED_RE]) {
+      regex.lastIndex = 0;
+      match = regex.exec(noStrings);
+      while (match !== null) {
+        const isQuoted = regex === TLS_REJECT_QUOTED_RE;
+        const validKey = !isQuoted || noComments.slice(match.index + 1, match.index + 19) === 'rejectUnauthorized';
+        if (validKey && previousNonSpaceChar(noStrings, match.index) !== '?') {
+          record(match.index, propMessage);
+        }
+        match = regex.exec(noStrings);
+      }
+    }
+
+    hits.sort((a, b) => a.index - b.index);
+    const findings = [];
+    for (const hit of hits) {
+      if (findings.length >= MAX_TOKENS_PER_FILE) {
+        reportFindingLimit(ctx, MAX_TOKENS_PER_FILE);
+        break;
+      }
+      const { line, column } = positionAt(noComments, hit.index);
+      findings.push({ line, column, message: hit.message });
+    }
+    return findings;
+  },
+});
+
+// One pass over a Python file: its subprocess imports, every call opening,
+// any other bracket, or shell=True. Import names are read from the masked
+// text, so an import in a comment or string does not count, and a bracketed
+// import may run over several lines. An import from another module is
+// consumed whole so its names are never read as a plain `import`, and
+// `def run(cmd, shell=True)` declares a function and calls nothing.
+const PYTHON_CALL_PART_RE =
+  /(?<![\w.])(?:from\s+subprocess\s+import\s+(?:\((?<fromBracket>[^()]*)\)|(?<fromLine>(?:[^\n;\\]|\\(?:\r?\n|.))*))|from\s+(?:[A-Za-z_][\w.]*|\.+[A-Za-z_][\w.]*|\.+)\s+import\s+(?:\([^()]*\)|(?:[^\n;\\]|\\(?:\r?\n|.))*)|import\s+(?<imports>(?:[^\n;\\]|\\(?:\r?\n|.))*)|def\s+[A-Za-z_]\w*\s*\(|(?<name>[A-Za-z_]\w*)\s*(?:\.\s*(?<attribute>[A-Za-z_]\w*)\s*)?\()|[()]|(?<![\w.])shell\s*=\s*True\b/g;
+
+const SUBPROCESS_FUNCTIONS = new Set(['run', 'Popen', 'call', 'check_call', 'check_output']);
+const PYTHON_IMPORT_NAME_RE = /^([A-Za-z_]\w*|\*)(?:\s+as\s+([A-Za-z_]\w*))?$/;
+const PYTHON_MODULE_NAME_RE = /^([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)(?:\s+as\s+([A-Za-z_]\w*))?$/;
+
+/**
+ * Blank out Python comments and string literal contents while preserving
+ * character offsets and newlines, so docs, examples and string arguments
+ * mentioning `shell=True` do not trigger findings.
+ */
+function maskPythonSource(text) {
+  const out = [];
+  let copied = 0;
+  let index = 0;
+
+  function blank(from, to) {
+    if (to <= from) return;
+    out.push(text.slice(copied, from), text.slice(from, to).replace(/[^\n]/g, ' '));
+    copied = to;
+  }
+
+  while (index < text.length) {
+    const char = text[index];
+    if (char === '#') {
+      const end = lineEndAfter(text, index, PYTHON_LINE_END);
+      blank(index, end);
+      index = end;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      const triple = text.slice(index, index + 3) === char.repeat(3);
+      const quoteLen = triple ? 3 : 1;
+      const start = index + quoteLen;
+      index = start;
+      while (index < text.length) {
+        if (text[index] === '\\') {
+          index += 2;
+          continue;
+        }
+        if (triple) {
+          if (text.slice(index, index + 3) === char.repeat(3)) break;
+        } else if (text[index] === char || text[index] === '\n' || text[index] === '\r') {
+          break;
+        }
+        index += 1;
+      }
+      const end = Math.min(index, text.length);
+      blank(start, end);
+      index = triple && text.slice(end, end + 3) === char.repeat(3) ? end + 3 : Math.min(end + 1, text.length);
+      continue;
+    }
+    index += 1;
+  }
+
+  out.push(text.slice(copied));
+  return out.join('');
+}
+
+/** Where a subprocess call starts that has shell=True as an argument of its own, not of a call inside it. */
+function shellTrueCalls(masked) {
+  // `subprocess.run(...)` is reported with or without its import, as before.
+  const moduleNames = new Set(['subprocess']);
+  const functionNames = new Set();
+  const candidates = new Map();
+  const open = [];
+  for (const match of masked.matchAll(PYTHON_CALL_PART_RE)) {
+    const { fromBracket, fromLine, imports, name, attribute } = match.groups;
+    if (fromBracket !== undefined || fromLine !== undefined) {
+      for (const entry of (fromBracket ?? fromLine).replace(/\\\r?\n/g, ' ').split(',')) {
+        const imported = PYTHON_IMPORT_NAME_RE.exec(entry.trim());
+        if (!imported) continue;
+        if (imported[1] === '*') {
+          for (const fn of SUBPROCESS_FUNCTIONS) functionNames.add(fn);
+        } else if (SUBPROCESS_FUNCTIONS.has(imported[1])) {
+          functionNames.add(imported[2] ?? imported[1]);
+        }
+      }
+    } else if (imports !== undefined) {
+      for (const entry of imports.replace(/\\\r?\n/g, ' ').split(',')) {
+        const imported = PYTHON_MODULE_NAME_RE.exec(entry.trim());
+        if (!imported) continue;
+        const module = imported[1].replace(/\s+/g, '');
+        if (module === 'subprocess') moduleNames.add(imported[2] ?? 'subprocess');
+        else if (!imported[2] && module.startsWith('subprocess.')) moduleNames.add('subprocess');
+      }
+    } else if (name !== undefined) {
+      open.push({ index: match.index, name, attribute });
+    } else if (match[0].endsWith('(')) {
+      open.push(null);
+    } else if (match[0] === ')') {
+      open.pop();
+    } else if (match[0].startsWith('shell')) {
+      // shell=True belongs to the innermost open call, if there is one. The
+      // call is only a candidate until the imports of the whole file are
+      // known, which they are once this single pass ends.
+      const call = open.at(-1);
+      if (call) candidates.set(call.index, call);
+    }
+  }
+  return [...candidates.values()]
+    .filter(({ name, attribute }) =>
+      attribute === undefined
+        ? functionNames.has(name)
+        : moduleNames.has(name) && SUBPROCESS_FUNCTIONS.has(attribute)
+    )
+    .map(({ index }) => index)
+    .sort((left, right) => left - right);
+}
+
+const pythonSubprocessShellTrue = defineRule({
+  id: 'repo/python-subprocess-shell-true',
+  title: 'Python subprocess called with shell=True',
+  category: 'repo',
+  severity: 'error',
+  cwe: 'CWE-78',
+  docsUrl: DOCS + 'repopython-subprocess-shell-true',
+  rationale:
+    'Calling subprocess.run, subprocess.Popen, subprocess.call, subprocess.check_call or subprocess.check_output with shell=True invokes a system shell and enables OS command injection when any argument is untrusted.',
+  fix: 'Pass the command and arguments as a list with shell=False (the default) instead of shell=True.',
+  appliesTo: ['**/*.py'],
+  check(ctx) {
+    const findings = [];
+    for (const start of shellTrueCalls(maskPythonSource(ctx.text))) {
+      if (findings.length >= MAX_TOKENS_PER_FILE) {
+        reportFindingLimit(ctx, MAX_TOKENS_PER_FILE);
+        break;
+      }
+      const { line, column } = positionAt(ctx.text, start);
+      findings.push({
+        line,
+        column,
+        message:
+          'subprocess call passes shell=True, which invokes a system shell and risks command injection. Pass an argument list without shell=True.',
+      });
+    }
+    return findings;
+  },
+});
+
+// Import statements, function definitions and calls, read from masked text. A
+// definition is consumed so that its name is never read as a call.
+const PYTHON_IMPORT_OR_CALL_RE =
+  /(?<![\w.])(?:from\s+(?<module>[\w.]+)\s+import\s+(?:\((?<bracket>[^()]*)\)|(?<names>(?:[^\n;\\]|\\(?:\r?\n|.))*))|import\s+(?<modules>(?:[^\n;\\]|\\(?:\r?\n|.))*)|def\s+\w+|(?<name>[A-Za-z_]\w*)\s*(?:\.\s*(?<attribute>[A-Za-z_]\w*)\s*)?\()/g;
+
+/** Where tempfile.mktemp is called, through the module or an imported name. */
+function mktempCalls(masked) {
+  // `tempfile.mktemp(...)` is reported with or without its import.
+  const moduleNames = new Set(['tempfile']);
+  const functionNames = new Set();
+  const calls = [];
+  for (const match of masked.matchAll(PYTHON_IMPORT_OR_CALL_RE)) {
+    const { module, bracket, names, modules, name, attribute } = match.groups;
+    if (name !== undefined) {
+      if (attribute === undefined || attribute === 'mktemp') {
+        calls.push({ index: match.index, name, attribute });
+      }
+      continue;
+    }
+    if (module !== undefined && module !== 'tempfile') continue;
+    const entries = (bracket ?? names ?? modules ?? '').replace(/\\\r?\n/g, ' ').split(',');
+    for (const entry of entries) {
+      const imported = PYTHON_IMPORT_NAME_RE.exec(entry.trim());
+      if (!imported) continue;
+      const [, original, alias] = imported;
+      if (module === undefined) {
+        if (original === 'tempfile') moduleNames.add(alias ?? original);
+      } else if (original === '*') {
+        functionNames.add('mktemp');
+      } else if (original === 'mktemp') {
+        functionNames.add(alias ?? original);
+      }
+    }
+  }
+  return calls
+    .filter(({ name, attribute }) =>
+      attribute === undefined ? functionNames.has(name) : moduleNames.has(name)
+    )
+    .map(({ index }) => index);
+}
+
+const pythonTempfileMktemp = defineRule({
+  id: 'repo/python-tempfile-mktemp',
+  title: 'Python tempfile.mktemp race condition',
+  category: 'repo',
+  severity: 'warning',
+  cwe: 'CWE-377',
+  docsUrl: DOCS + 'repopython-tempfile-mktemp',
+  rationale:
+    'tempfile.mktemp returns a file name without creating the file. Before the program opens that name, another local user can create a file or a symbolic link there and redirect the write or read what is written.',
+  fix: 'Use tempfile.NamedTemporaryFile or tempfile.mkstemp, which create the file when they choose its name.',
+  appliesTo: ['**/*.py'],
+  check(ctx) {
+    const findings = [];
+    for (const start of mktempCalls(maskPythonSource(ctx.text))) {
+      if (findings.length >= MAX_TOKENS_PER_FILE) {
+        reportFindingLimit(ctx, MAX_TOKENS_PER_FILE);
+        break;
+      }
+      const { line, column } = positionAt(ctx.text, start);
+      findings.push({
+        line,
+        column,
+        message:
+          'tempfile.mktemp returns a name without creating the file, so another user can claim it first. Use tempfile.NamedTemporaryFile or tempfile.mkstemp.',
+      });
+    }
+    return findings;
+  },
+});
+
+// Imports, function definitions, calls, every other bracket and debug=True,
+// read from masked text. A definition is consumed so that its name is never
+// read as a call.
+const FLASK_PART_RE =
+  /(?<![\w.])(?:from\b\s*(?<module>[\w.]+)\s+import\s+(?:\((?<bracket>[^()]*)\)|(?<names>(?:[^\n;\\]|\\(?:\r?\n|.))*))|import\s+(?<modules>(?:[^\n;\\]|\\(?:\r?\n|.))*)|def\s+\w+|(?<callee>[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*){0,9})\s*\()|(?<chainedRun>\.\s*run\s*\()|[()]|(?<![\w.])(?<debug>debug\s*=\s*True)\b/g;
+const PYTHON_TARGET_RE = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/;
+
+/** The names that `app = `, `app: Flask = ` or `(app := ` in front of `index` assign to. */
+function assignedNames(masked, index) {
+  const before = masked.slice(Math.max(0, index - 200), index);
+  const start = Math.max(...['\n', ';', '('].map((char) => before.lastIndexOf(char)));
+  const parts = before.slice(start + 1).split('=');
+  if (parts.length < 2 || parts.pop().trim() !== '') return [];
+  // f(app=Flask(...)) names a parameter.
+  if (before[start] === '(' && !parts[0].trimEnd().endsWith(':')) return [];
+  const names = parts.map((part) => part.replace(/:.*$/, '').trim());
+  return names.every((name) => PYTHON_TARGET_RE.test(name)) ? names : [];
+}
+
+/** Where run is called with debug=True on a Flask(...) object or a name assigned from one. */
+function flaskDebugCalls(masked) {
+  const moduleNames = new Set();
+  const classNames = new Set();
+  const created = [];
+  const runs = new Set();
+  const open = [];
+  let closed = null;
+  let closedEnd = 0;
+  for (const match of masked.matchAll(FLASK_PART_RE)) {
+    const { module, bracket, names, modules, callee, chainedRun, debug } = match.groups;
+    if (module !== undefined || modules !== undefined) {
+      if (module !== undefined && module !== 'flask') continue;
+      for (const entry of (bracket ?? names ?? modules).replace(/\\\r?\n/g, ' ').split(',')) {
+        const imported = PYTHON_IMPORT_NAME_RE.exec(entry.trim());
+        if (!imported) continue;
+        const [, original, alias] = imported;
+        if (module === undefined) {
+          if (original === 'flask') moduleNames.add(alias ?? original);
+        } else if (original === 'Flask' || original === '*') {
+          classNames.add(alias ?? 'Flask');
+        }
+      }
+    } else if (callee !== undefined) {
+      const path = callee.replace(/\s+/g, '');
+      const call = { index: match.index, path };
+      if (path.endsWith('.run')) call.receiver = path.slice(0, -'.run'.length);
+      else created.push(call);
+      open.push(call);
+    } else if (chainedRun !== undefined) {
+      const isChained = closed !== null && masked.slice(closedEnd, match.index).trim() === '';
+      open.push(isChained ? { index: closed.index, chainedTo: closed } : null);
+      closed = null; // the text behind it is read once
+    } else if (match[0] === '(') {
+      open.push(null);
+    } else if (match[0] === ')') {
+      closed = open.pop() ?? null;
+      closedEnd = match.index + 1;
+    } else if (debug !== undefined) {
+      const call = open.at(-1);
+      if (call) runs.add(call);
+    }
+  }
+
+  // The imports of the whole file are known only now.
+  const isFlask = ({ path = '' }) => {
+    const dot = path.lastIndexOf('.');
+    return dot === -1 ? classNames.has(path) : path.slice(dot) === '.Flask' && moduleNames.has(path.slice(0, dot));
+  };
+  const appNames = new Set(created.filter(isFlask).flatMap(({ index }) => assignedNames(masked, index)));
+  return [...runs]
+    .filter(({ receiver, chainedTo }) => (chainedTo ? isFlask(chainedTo) : appNames.has(receiver)))
+    .map(({ index }) => index)
+    .sort((left, right) => left - right);
+}
+
+const pythonFlaskDebugTrue = defineRule({
+  id: 'repo/python-flask-debug-true',
+  title: 'Flask app started with debug=True',
+  category: 'repo',
+  severity: 'warning',
+  cwe: 'CWE-489',
+  docsUrl: DOCS + 'repopython-flask-debug-true',
+  rationale:
+    'With debug=True, Flask starts the Werkzeug debugger. Its console runs Python code from the browser, protected only by a PIN, so anyone who reaches an exposed server may be able to run code on it.',
+  fix: 'Remove debug=True. Use flask run --debug on your own machine, and a production server such as gunicorn for deployments.',
+  appliesTo: ['**/*.py'],
+  check(ctx) {
+    const findings = [];
+    for (const start of flaskDebugCalls(maskPythonSource(ctx.text))) {
+      if (findings.length >= MAX_TOKENS_PER_FILE) {
+        reportFindingLimit(ctx, MAX_TOKENS_PER_FILE);
+        break;
+      }
+      const { line, column } = positionAt(ctx.text, start);
+      findings.push({
+        line,
+        column,
+        message:
+          'This Flask app runs with debug=True, which starts a debugger that can run code from the browser. Remove it and use flask run --debug on your own machine.',
+      });
+    }
+    return findings;
+  },
+});
+
+const HASHLIB_FUNCTIONS = new Set(['md5', 'sha1', 'new']);
+const WEAK_HASH_NAME_RE = /^(md5|sha-?1)$/i;
+
+/** The text of a call argument list at its own level, nested brackets blanked. */
+function topLevelArguments(args) {
+  let depth = 0;
+  let out = '';
+  for (const char of args) {
+    if (char === '(' || char === '[' || char === '{') {
+      depth += 1;
+      out += ' ';
+    } else if (char === ')' || char === ']' || char === '}') {
+      depth = Math.max(0, depth - 1);
+      out += ' ';
+    } else {
+      out += depth === 0 ? char : ' ';
+    }
+  }
+  return out;
+}
+
+/** Offset and text of each argument of a masked call. */
+function maskedArguments(args) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < args.length; index += 1) {
+    const char = args[index];
+    if (char === '(' || char === '[' || char === '{') depth += 1;
+    else if (char === ')' || char === ']' || char === '}') depth = Math.max(0, depth - 1);
+    else if (char === ',' && depth === 0) {
+      parts.push({ offset: start, part: args.slice(start, index) });
+      start = index + 1;
+    }
+  }
+  parts.push({ offset: start, part: args.slice(start) });
+  return parts;
+}
+
+// An argument that is one string, in masked text, where its contents are blank.
+const MASKED_STRING_ARGUMENT_RE = /^(\s*(?<keyword>name\s*=\s*)?[rRfFuU]?('''|"""|'|"))(?<blank>\s*)\3\s*$/;
+
+/**
+ * Where hashlib.md5, hashlib.sha1 or hashlib.new with a weak name is called,
+ * through the module or an imported name, without usedforsecurity=False.
+ * Calls are read from the masked text, so comments and strings do not fire;
+ * the name given to hashlib.new is read back from the original text at the
+ * same offsets, because the mask blanks string contents.
+ */
+function weakHashCalls(masked, text, onLimit) {
+  // `hashlib.md5(...)` is reported with or without its import.
+  const moduleNames = new Set(['hashlib']);
+  const functionNames = new Map();
+  const calls = [];
+  for (const match of masked.matchAll(PYTHON_IMPORT_OR_CALL_RE)) {
+    const { module, bracket, names, modules, name, attribute } = match.groups;
+    if (name !== undefined) {
+      if (attribute === undefined || HASHLIB_FUNCTIONS.has(attribute)) {
+        calls.push({ index: match.index, name, attribute, openParen: match.index + match[0].length - 1 });
+      }
+      continue;
+    }
+    if (module !== undefined && module !== 'hashlib') continue;
+    const entries = (bracket ?? names ?? modules ?? '').replace(/\\\r?\n/g, ' ').split(',');
+    for (const entry of entries) {
+      const imported = PYTHON_IMPORT_NAME_RE.exec(entry.trim());
+      if (!imported) continue;
+      const [, original, alias] = imported;
+      if (module === undefined) {
+        if (original === 'hashlib') moduleNames.add(alias ?? original);
+      } else if (original === '*') {
+        for (const fn of HASHLIB_FUNCTIONS) functionNames.set(fn, fn);
+      } else if (HASHLIB_FUNCTIONS.has(original)) {
+        functionNames.set(alias ?? original, original);
+      }
+    }
+  }
+
+  const findings = [];
+  let scanned = 0;
+  for (const call of calls) {
+    const original = call.attribute === undefined ? functionNames.get(call.name) : call.attribute;
+    const known = call.attribute === undefined ? original !== undefined : moduleNames.has(call.name);
+    if (!known) continue;
+    if (scanned > MAX_ARGUMENT_CHARACTERS) {
+      onLimit();
+      break;
+    }
+    const args = readCallArgument(masked, call.openParen, (length) => {
+      scanned += length;
+    });
+    if (/(?<![\w.])usedforsecurity\s*=\s*False\b/.test(topLevelArguments(args))) continue;
+    if (original !== 'new') {
+      findings.push({ index: call.index, algorithm: original, viaNew: false });
+      continue;
+    }
+    let weak = null;
+    for (const [position, { offset, part }] of maskedArguments(args).entries()) {
+      const string = MASKED_STRING_ARGUMENT_RE.exec(part);
+      if (!string || (position > 0 && string.groups.keyword === undefined)) continue;
+      const from = call.openParen + 1 + offset + string[1].length;
+      const algorithm = text.slice(from, from + string.groups.blank.length);
+      weak = WEAK_HASH_NAME_RE.exec(algorithm);
+      break;
+    }
+    if (weak) findings.push({ index: call.index, algorithm: weak[1].toLowerCase(), viaNew: true });
+  }
+  return findings;
+}
+
+const pythonHashlibWeakHash = defineRule({
+  id: 'repo/python-hashlib-weak-hash',
+  title: 'Python hashlib called with a weak hash algorithm',
+  category: 'repo',
+  severity: 'warning',
+  cwe: 'CWE-328',
+  docsUrl: DOCS + 'repopython-hashlib-weak-hash',
+  rationale:
+    'MD5 and SHA-1 are cryptographically broken. Practical collision attacks exist for both, so neither is safe for signatures, integrity checks or password hashing.',
+  fix: 'Use hashlib.sha256 or a stronger algorithm, and a password hash such as hashlib.scrypt for passwords. If MD5 or SHA-1 is only a checksum with no security purpose, pass usedforsecurity=False to say so.',
+  appliesTo: ['**/*.py'],
+  check(ctx) {
+    const masked = maskPythonSource(ctx.text);
+    const calls = weakHashCalls(masked, ctx.text, () => {
+      ctx.diagnostic?.('call-scan-work-limit', `${ctx.path}: too many nested hashlib calls; later calls were not checked`);
+    });
+    const findings = [];
+    for (const call of calls) {
+      if (findings.length >= MAX_TOKENS_PER_FILE) {
+        reportFindingLimit(ctx, MAX_TOKENS_PER_FILE);
+        break;
+      }
+      const { line, column } = positionAt(ctx.text, call.index);
+      const called = call.viaNew ? `hashlib.new("${call.algorithm}")` : `hashlib.${call.algorithm}`;
+      findings.push({
+        line,
+        column,
+        message: `${called} uses a weak hash algorithm. Use hashlib.sha256 or stronger, or pass usedforsecurity=False if this is only a checksum.`,
+      });
+    }
+    return findings;
+  },
+});
+
 export const repoRules = Object.freeze([
   hardcodedToken,
   dangerousEval,
@@ -422,4 +1139,9 @@ export const repoRules = Object.freeze([
   childProcessInjection,
   missingSecurityPolicy,
   committedDotenv,
+  tlsRejectUnauthorizedFalse,
+  pythonSubprocessShellTrue,
+  pythonTempfileMktemp,
+  pythonFlaskDebugTrue,
+  pythonHashlibWeakHash,
 ]);

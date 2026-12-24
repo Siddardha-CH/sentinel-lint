@@ -6,22 +6,27 @@
  *   1  at least one finding reached the fail threshold
  *   2  usage error, missing path or invalid configuration
  *   3  unexpected internal error
+ *   4  no finding reached the threshold, but part of the repository could not
+ *      be checked, so the scan is not a pass
  */
 
-import { promises as fs } from 'node:fs';
+import { promises as fs, realpathSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { applyBaseline, BaselineError, formatBaseline, loadBaseline } from './baseline.mjs';
 import { ConfigError, CONFIG_FILE, DEFAULT_CONFIG, loadConfig } from './config.mjs';
 import { resolveRules, scan } from './engine.mjs';
 import { formatReport, REPORTER_NAMES } from './reporters/index.mjs';
+import { applyFixes, formatFixDiff, formatFixSummary, planFixes } from './fix.mjs';
 import { PluginError, loadPluginRules } from './plugins.mjs';
 import { loadBuiltinRules, RULE_COUNT } from './rules/index.mjs';
 import { meetsThreshold, SEVERITIES } from './rule-api.mjs';
+import { singleLine } from './text.mjs';
 import { VERSION } from './version.mjs';
+import { isSameFile, writeTarget, writeWithoutLinks } from './write-target.mjs';
 
-export const EXIT_CODES = Object.freeze({ ok: 0, findings: 1, usage: 2, internal: 3 });
+export const EXIT_CODES = Object.freeze({ ok: 0, findings: 1, usage: 2, internal: 3, incomplete: 4 });
 
 const COMMANDS = new Set(['scan', 'rules', 'init', 'help', 'version']);
 
@@ -51,6 +56,9 @@ Scan options:
   --baseline <file>      Fail only on findings that are not in this baseline
   --write-baseline <file>
                          Record the current findings as a baseline and exit 0
+  --fix                  Move untrusted expressions in run: scripts into env:, then
+                         report what is left; unclear cases are skipped and listed
+  --fix-dry-run          Print the changes --fix would make and write nothing
   --color / --no-color   Force ANSI colors on or off
 
 Init options:
@@ -60,7 +68,9 @@ General:
   -h, --help             Show this text
   -v, --version          Print the version
 
-Exit codes: 0 clean, 1 findings at or above the threshold, 2 usage, config or baseline error, 3 internal error.
+Exit codes: 0 clean, 1 findings at or above the threshold, 2 usage, config or baseline error, 3 internal error,
+4 scan incomplete: a file or rule could not be checked, so the result is not a pass.
+--fail-on off always exits 0 after a scan.
 `;
 
 export class UsageError extends Error {
@@ -91,6 +101,8 @@ const BOOLEAN_FLAGS = new Set([
   'color',
   'no-color',
   'force',
+  'fix',
+  'fix-dry-run',
   'help',
   'version',
 ]);
@@ -129,6 +141,8 @@ export function parseArgv(argv) {
     baseline: null,
     writeBaseline: null,
     force: false,
+    fix: false,
+    fixDryRun: false,
     help: false,
     version: false,
   };
@@ -244,6 +258,18 @@ export function parseArgv(argv) {
   if (options.baseline !== null && options.writeBaseline !== null) {
     throw new UsageError('--baseline and --write-baseline cannot be used together');
   }
+  if (options.command !== 'scan' && (options.fix || options.fixDryRun)) {
+    throw new UsageError('--fix and --fix-dry-run are only valid for scan');
+  }
+  if (options.fix && options.fixDryRun) {
+    throw new UsageError('--fix and --fix-dry-run cannot be used together');
+  }
+  if (options.fixDryRun && (options.output !== null || options.writeBaseline !== null)) {
+    throw new UsageError('--fix-dry-run writes no files, so it cannot be used with --output or --write-baseline');
+  }
+  if (options.fixDryRun && options.format !== null && options.format !== 'terminal') {
+    throw new UsageError('--fix-dry-run prints a diff, so it cannot be used with another format');
+  }
   if (options.command !== 'init' && options.force) {
     throw new UsageError('--force is only valid for init');
   }
@@ -267,18 +293,62 @@ function summarize(result) {
   })`;
 }
 
-/** Whether two paths name one file, also through a link. Either may not exist yet. */
-async function isSameFile(left, right) {
-  if (right === null) return false;
-  const real = async (file) => {
-    try {
-      return await fs.realpath(file);
-    } catch {
-      const parent = await fs.realpath(path.dirname(file)).catch(() => path.dirname(file));
-      return path.join(parent, path.basename(file));
+/**
+ * The scanned folder can hold links that somebody else made. One of them must
+ * not send a report or a baseline to a file outside of that folder.
+ * @returns {Promise<string | null>} Where the write ends up, or null for a file outside of all folders.
+ */
+async function assertWritesInside(file, name, folders) {
+  if (file === null) return null;
+  const target = await writeTarget(file);
+  let guarded = false;
+  for (const folder of folders) {
+    const real = await writeTarget(folder);
+    const inside = (root, item) => !/^\.\.(?:[\\/]|$)/.test(path.relative(root, item)) && !path.isAbsolute(path.relative(root, item));
+    if (!inside(folder, file)) continue;
+    guarded = true;
+    if (target === null || real === null || !inside(real, target)) {
+      throw new UsageError(`${name} goes through a link that leaves ${folder}. Give the path of the real file instead`);
     }
-  };
-  return left === right || (await real(left)) === (await real(right));
+  }
+  return guarded ? target : null;
+}
+
+/** Write a file. In the given folders, no link is followed that was not checked just before. */
+async function writeInside(file, name, folders, text) {
+  const target = await assertWritesInside(file, name, folders);
+  if (target === null) await fs.writeFile(file, text, 'utf8');
+  else if (!(await writeWithoutLinks(target, text))) throw new UsageError(`${name} was replaced by a link while it was written`);
+}
+
+/**
+ * Findings come first, except those that a baseline knows. Without one, a scan
+ * that could not check everything is not a pass, unless the caller asked never
+ * to fail.
+ */
+export function exitCodeFor(result, threshold) {
+  if (result.findings.some((finding) => finding.baselineState !== 'unchanged' && meetsThreshold(finding.severity, threshold))) return EXIT_CODES.findings;
+  if (result.complete === false && threshold !== 'off' && threshold !== 'none') return EXIT_CODES.incomplete;
+  return EXIT_CODES.ok;
+}
+
+/** Text for stderr that names what a scan could not check. */
+export function incompleteNotice(result, limit = 10) {
+  const lines = [`sentinel-lint: scan incomplete, ${result.incomplete.length} ${result.incomplete.length === 1 ? 'part' : 'parts'} could not be checked:`];
+  for (const reason of result.incomplete.slice(0, limit)) {
+    lines.push(`sentinel-lint:   ${singleLine(reason.code)}: ${singleLine(reason.message)}`);
+  }
+  if (result.incomplete.length > limit) lines.push(`sentinel-lint:   ... ${result.incomplete.length - limit} more`);
+  return `${lines.join('\n')}\n`;
+}
+
+/** Plan the edits for a scan. A single file named through a link stays as it is. */
+async function planScanFixes(target, scanned, config) {
+  const plan = planFixes(scanned, { maxFileSize: config.maxFileSize });
+  const stat = await fs.lstat(target);
+  if (!stat.isSymbolicLink() || (await fs.stat(target)).isDirectory()) return plan;
+  const refused = plan.fixed.map(({ file, line, column }) => ({ file, line, column, reason: 'the scan path is a link to a file' }));
+  return { files: [], fixed: [], skipped: [...plan.skipped, ...refused] };
 }
 
 export async function loadRulesForScan(configResult, cliPlugins) {
@@ -318,7 +388,7 @@ async function commandScan(options, io) {
     ...(options.config === null ? {} : { configPath: options.config }),
   });
   for (const warning of configResult.warnings) {
-    write(io.stderr, `sentinel-lint: warning: ${warning}\n`);
+    write(io.stderr, `sentinel-lint: warning: ${singleLine(warning)}\n`);
   }
 
   const config = {
@@ -332,18 +402,48 @@ async function commandScan(options, io) {
   const baselinePath = resolvePath(options.baseline);
   const writeBaselinePath = resolvePath(options.writeBaseline);
   const reportPath = options.output === '-' ? null : resolvePath(options.output);
-  if (reportPath !== null && (await isSameFile(reportPath, baselinePath ?? writeBaselinePath))) {
+  const baselineFile = baselinePath ?? writeBaselinePath;
+  if (reportPath !== null && baselineFile !== null && (await isSameFile(reportPath, baselineFile))) {
     throw new UsageError('--output and the baseline must be different files');
   }
+  const scanFolder = stat.isDirectory() ? target : path.dirname(target);
+  const guardedFolders = [scanFolder, io.cwd];
+  await assertWritesInside(writeBaselinePath, options.writeBaseline, guardedFolders);
+  await assertWritesInside(reportPath, options.output, guardedFolders);
   // Read the baseline before scanning so that a broken one fails fast.
   const baseline = baselinePath === null ? null : await loadBaseline(baselinePath, options.baseline);
 
   const rules = await loadRulesForScan(configResult, options.plugins);
-  const scanned = await scan({ root: target, config, rules });
+  let scanned = await scan({ root: target, config, rules });
+  let fixDiff = null;
+  let staleBefore = null;
+  if (options.fix || options.fixDryRun) {
+    let plan = await planScanFixes(target, scanned, config);
+    if (options.fixDryRun) {
+      fixDiff = formatFixDiff(plan.files);
+    } else {
+      for (const file of plan.files) {
+        for (const other of [reportPath, writeBaselinePath]) {
+          if (other !== null && (await isSameFile(file.absolutePath, other))) {
+            throw new UsageError('the report or baseline would replace a file that --fix changes');
+          }
+        }
+      }
+      plan = await applyFixes(await fs.realpath(scanFolder), plan);
+      if (plan.files.length > 0) {
+        // Report what is on disk now, not what the first scan saw. An entry is
+        // not stale because its finding was just fixed.
+        if (baseline !== null) staleBefore = applyBaseline(scanned, baseline).baseline.stale;
+        scanned = await scan({ root: target, config, rules });
+      }
+    }
+    write(io.stderr, formatFixSummary(plan, { dryRun: options.fixDryRun, quiet: options.quiet }));
+  }
   const result = baseline === null ? scanned : applyBaseline(scanned, baseline);
+  if (staleBefore !== null) result.baseline.stale = staleBefore;
 
   const format = options.format ?? 'terminal';
-  const report = formatReport(format, result, {
+  const report = fixDiff ?? formatReport(format, result, {
     version: VERSION,
     quiet: options.quiet,
     color: options.color ?? undefined,
@@ -355,7 +455,7 @@ async function commandScan(options, io) {
       write(io.stdout, report);
     } else {
       const outputPath = path.resolve(io.cwd, options.output);
-      await fs.writeFile(outputPath, report, 'utf8');
+      await writeInside(outputPath, options.output, guardedFolders, report);
       if (!options.quiet) {
         write(io.stderr, `sentinel-lint: wrote ${format} report to ${path.relative(io.cwd, outputPath) || outputPath}\n`);
       }
@@ -367,10 +467,16 @@ async function commandScan(options, io) {
     }
   }
 
+  if (!result.complete && (fixDiff !== null || format !== 'terminal' || (options.output !== null && options.output !== '-'))) {
+    write(io.stderr, incompleteNotice(result));
+  }
+
+  const threshold = config.failOn ?? DEFAULT_CONFIG.failOn;
   if (writeBaselinePath !== null) {
     try {
-      await fs.writeFile(writeBaselinePath, formatBaseline(result.findings), 'utf8');
+      await writeInside(writeBaselinePath, options.writeBaseline, guardedFolders, formatBaseline(result.findings));
     } catch (error) {
+      if (error instanceof UsageError) throw error;
       throw new BaselineError(`could not write baseline file ${options.writeBaseline}: ${error.code ?? error.message}`);
     }
     if (!options.quiet) {
@@ -380,14 +486,14 @@ async function commandScan(options, io) {
         `sentinel-lint: wrote baseline with ${count} ${count === 1 ? 'finding' : 'findings'} to ${options.writeBaseline}\n`,
       );
     }
-    return EXIT_CODES.ok;
+    // Every finding is recorded, so only the parts that were not checked are left.
+    if (!result.complete) {
+      write(io.stderr, 'sentinel-lint: this baseline comes from an incomplete scan, so findings in the parts that could not be checked are not in it\n');
+    }
+    return exitCodeFor({ ...result, findings: [] }, threshold);
   }
 
-  const threshold = config.failOn ?? DEFAULT_CONFIG.failOn;
-  const failing = result.findings.some(
-    (finding) => finding.baselineState !== 'unchanged' && meetsThreshold(finding.severity, threshold),
-  );
-  return failing ? EXIT_CODES.findings : EXIT_CODES.ok;
+  return exitCodeFor(result, threshold);
 }
 
 async function commandRules(options, io) {
@@ -471,7 +577,7 @@ async function commandInit(options, io) {
     }
   }
 
-  await fs.writeFile(configPath, `${JSON.stringify(STARTER_CONFIG, null, 2)}\n`, 'utf8');
+  await writeInside(configPath, CONFIG_FILE, [target], `${JSON.stringify(STARTER_CONFIG, null, 2)}\n`);
   write(io.stdout, `sentinel-lint: wrote ${path.relative(io.cwd, configPath) || configPath}\n`);
   return EXIT_CODES.ok;
 }
@@ -525,12 +631,12 @@ export async function run(argv, io = {}) {
       error instanceof PluginError ||
       error instanceof BaselineError
     ) {
-      write(streams.stderr, `sentinel-lint: ${error.message}\n`);
+      write(streams.stderr, `sentinel-lint: ${singleLine(error.message)}\n`);
       return EXIT_CODES.usage;
     }
     write(
       streams.stderr,
-      `sentinel-lint: internal error: ${error && error.stack ? error.stack : String(error)}\n`,
+      `sentinel-lint: internal error: ${singleLine(error && error.stack ? error.stack : error)}\n`,
     );
     return EXIT_CODES.internal;
   }
@@ -556,7 +662,9 @@ export { HELP };
 export function isDirectInvocation(moduleUrl, entry) {
   if (entry === undefined || entry === null) return false;
   try {
-    return moduleUrl === pathToFileURL(path.resolve(entry)).href;
+    // Node resolves symbolic links for the module but not for the argument. A
+    // plain comparison would skip the whole scan, and the step would pass.
+    return realpathSync(fileURLToPath(moduleUrl)) === realpathSync(path.resolve(entry));
   } catch {
     return false;
   }

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { byRule, scanTree } from './helpers.mjs';
-import { analyzeWorkflowPermissions, collectShellUnits, collectRunBlocks } from '../src/rules/actions.mjs';
+import { analyzeWorkflowPermissions } from '../src/rules/actions.mjs';
+import { collectShellUnits } from '../src/rules/run-script.mjs';
 
 const WORKFLOW = '.github/workflows/ci.yml';
 const PINNED = '0123456789abcdef0123456789abcdef01234567';
@@ -292,9 +293,7 @@ test('actions/env-file-injection handles CRLF workflow input', async (t) => {
 });
 
 test('collectShellUnits keeps heredoc bodies with the opening command', () => {
-  const lines = ['jobs:', '  test:', '    steps:', '      - run: |', '          cat <<EOF >> "$GITHUB_ENV"', '          A=1', '          EOF'];
-  const blocks = collectRunBlocks(lines);
-  const units = collectShellUnits(lines, blocks[0]);
+  const units = collectShellUnits('cat <<EOF >> "$GITHUB_ENV"\nA=1\nEOF\n');
   assert.equal(units.length, 1);
   assert.match(units[0].text, /A=1/);
 });
@@ -437,6 +436,25 @@ test('actions/github-script-injection accepts runtime access and trusted context
     ]),
   );
   assert.equal(byRule(result, GITHUB_SCRIPT_RULE).length, 0);
+});
+
+test('actions/github-script-injection allows an expression that can only be fixed text', async (t) => {
+  const scripted = (expression) => ({
+    '.github/workflows/ci.yml': [
+      'jobs:',
+      '  b:',
+      '    steps:',
+      '      - uses: actions/github-script@v8',
+      '        with:',
+      '          script: |',
+      `            f("${expression}")`,
+      '',
+    ].join('\n'),
+  });
+  const quiet = await scanTree(t, scripted("${{ inputs.beta && 'beta' || '' }}"));
+  assert.equal(byRule(quiet, GITHUB_SCRIPT_RULE).length, 0);
+  const loud = await scanTree(t, scripted("${{ inputs.beta || '' }}"));
+  assert.equal(byRule(loud, GITHUB_SCRIPT_RULE).length, 1);
 });
 
 test('actions/github-script-injection ignores other inputs and other actions', async (t) => {

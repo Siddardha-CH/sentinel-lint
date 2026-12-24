@@ -7,6 +7,7 @@ import {
   isDockerSocketVolumeLine,
   isDockerfile,
 } from '../src/rules/containers.mjs';
+import { securitySurface } from '../src/surfaces.mjs';
 
 function dockerScan(t, text, name = 'Dockerfile') {
   return scanTree(t, { [name]: `${text}\n` });
@@ -34,6 +35,77 @@ test('isDockerfile accepts a .dockerfile suffix case insensitively', () => {
 
 test('isDockerfile rejects an ordinary source file', () => {
   assert.equal(isDockerfile({ name: 'docker-setup.sh' }), false);
+});
+
+test('isDockerfile rejects a lower case dockerfile.* name with a source code extension', () => {
+  for (const extension of ['py', 'pyi', 'js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'go', 'rb', 'rs', 'java', 'kt', 'php', 'cs', 'sh']) {
+    assert.equal(isDockerfile({ name: `dockerfile.${extension}` }), false, extension);
+  }
+});
+
+test('isDockerfile judges a dockerfile.* name by its last extension', () => {
+  assert.equal(isDockerfile({ name: 'dockerfile.test.ts' }), false);
+  assert.equal(isDockerfile({ name: 'dockerfile.prod.py' }), false);
+  assert.equal(isDockerfile({ name: 'dockerfile.py.prod' }), true);
+});
+
+test('isDockerfile keeps a capital D name with a source code extension as a Dockerfile', () => {
+  for (const name of ['Dockerfile.go', 'Dockerfile.py', 'Dockerfile.sh', 'Dockerfile.ts']) {
+    assert.equal(isDockerfile({ name }), true, name);
+  }
+});
+
+test('isDockerfile matches source code extensions in lower case only', () => {
+  assert.equal(isDockerfile({ name: 'DOCKERFILE.py' }), true);
+  assert.equal(isDockerfile({ name: 'dockerfile.PY' }), true);
+});
+
+test('isDockerfile rejects a dockerfile.* name ending in .md in any case', () => {
+  for (const name of ['dockerfile.md', 'Dockerfile.md', 'DOCKERFILE.MD', 'Dockerfile.Md']) {
+    assert.equal(isDockerfile({ name }), false, name);
+  }
+});
+
+test('isDockerfile keeps the other dockerfile.* names and the plain names as Dockerfiles', () => {
+  for (const name of [
+    'Dockerfile',
+    'dockerfile',
+    'DOCKERFILE',
+    'Dockerfile.prod',
+    'dockerfile.prod',
+    'Dockerfile.dev',
+    'Web.Dockerfile',
+    'web.dockerfile',
+    'dockerfile.dockerfile',
+    'dockerfile.md.dockerfile',
+    'dockerfile.py.prod',
+  ]) {
+    assert.equal(isDockerfile({ name }), true, name);
+  }
+  assert.equal(isDockerfile({}), false);
+});
+
+test('the scanner and the container rules agree on what a Dockerfile is', () => {
+  for (const name of [
+    'Dockerfile', 'dockerfile', 'Dockerfile.prod', 'Dockerfile.dev', 'Dockerfile.go', 'Web.Dockerfile',
+    'dockerfile.py', 'dockerfile.test.ts', 'Dockerfile.md', 'docker-setup.sh',
+  ]) {
+    const surface = isDockerfile({ name }) ? 'container' : null;
+    assert.equal(securitySurface(name), surface, name);
+    assert.equal(securitySurface(`src/${name}`), surface, name);
+  }
+});
+
+test('container rules skip src/dockerfile.py but still scan Dockerfile.go', async (t) => {
+  const result = await scanTree(t, {
+    'src/dockerfile.py': 'from pathlib import Path\n',
+    'Dockerfile.go': 'FROM debian\n',
+  });
+  const containerFindings = result.findings.filter((finding) => finding.ruleId.startsWith('container/'));
+  assert.equal(containerFindings.filter((finding) => finding.file === 'src/dockerfile.py').length, 0);
+  const mutable = byRule(result, 'container/mutable-base-image');
+  assert.equal(mutable.length, 1);
+  assert.equal(mutable[0].file, 'Dockerfile.go');
 });
 
 test('isComposeFile accepts compose.yml and docker-compose.yaml', () => {
@@ -496,6 +568,56 @@ test('container/host-network ignores comments', async (t) => {
   assert.equal(byRule(result, 'container/host-network').length, 0);
 });
 
+test('container/compose-pid-ipc-host flags pid host and ipc host', async (t) => {
+  const result = await composeScan(t, composeService(['    pid: host', '    ipc: "host"']), 'docker-compose.yaml');
+  const found = byRule(result, 'container/compose-pid-ipc-host');
+  assert.equal(found.length, 2);
+  assert.equal(found[0].line, 4);
+  assert.equal(found[0].severity, 'error');
+  assert.match(found[0].message, /pid: host/);
+  assert.equal(found[1].line, 5);
+  assert.match(found[1].message, /ipc: host/);
+});
+
+test('container/compose-pid-ipc-host flags variable defaults resolving to host', async (t) => {
+  const result = await composeScan(t, composeService(['    ipc: ${IPC_MODE:-host}']));
+  assert.equal(byRule(result, 'container/compose-pid-ipc-host').length, 1);
+});
+
+test('container/compose-pid-ipc-host ignores safe namespaces and comments as near misses', async (t) => {
+  const result = await composeScan(
+    t,
+    composeService(['    pid: service:other', '    ipc: shareable', '    # pid: host', '    # ipc: host']),
+  );
+  assert.equal(byRule(result, 'container/compose-pid-ipc-host').length, 0);
+});
+
+test('container/compose-pid-ipc-host ignores nested environment keys such as IPC host', async (t) => {
+  const result = await composeScan(
+    t,
+    composeService(['    environment:', '      IPC: host']),
+  );
+  assert.equal(byRule(result, 'container/compose-pid-ipc-host').length, 0);
+});
+
+test('container/compose-pid-ipc-host follows merge keys and alias services', async (t) => {
+  const mergedResult = await composeScan(
+    t,
+    ['x-base: &base', '  pid: host', 'services:', '  app:', '    image: example/app:1.0.0', '    <<: *base'].join('\n'),
+  );
+  const mergedFindings = byRule(mergedResult, 'container/compose-pid-ipc-host');
+  assert.equal(mergedFindings.length, 1);
+  assert.equal(mergedFindings[0].line, 2);
+
+  const aliasedService = await composeScan(
+    t,
+    ['x-service: &svc', '  image: example/app:1.0.0', '  ipc: host', 'services:', '  app: *svc'].join('\n'),
+  );
+  const aliasFindings = byRule(aliasedService, 'container/compose-pid-ipc-host');
+  assert.equal(aliasFindings.length, 1);
+  assert.equal(aliasFindings[0].line, 3);
+});
+
 test('isDockerSocketVolumeLine accepts short syntax host socket mounts', () => {
   assert.equal(isDockerSocketVolumeLine('- /var/run/docker.sock:/var/run/docker.sock'), true);
   assert.equal(isDockerSocketVolumeLine('  - "/var/run/docker.sock:/var/run/docker.sock"'), true);
@@ -722,4 +844,352 @@ test('a minimal isolated Compose service produces no container findings', async 
     composeService(['    privileged: false', '    network_mode: bridge', '    volumes:', '      - ./app:/app:ro']),
   );
   assert.equal(result.findings.filter((finding) => finding.category === 'container').length, 0);
+});
+
+test('container/compose-cap-add-dangerous flags each dangerous capability', async (t) => {
+  for (const cap of ['ALL', 'SYS_ADMIN', 'NET_ADMIN', 'SYS_PTRACE', 'SYS_MODULE', 'DAC_OVERRIDE']) {
+    const result = await composeScan(t, composeService(['    cap_add:', `      - ${cap}`]));
+    const found = byRule(result, 'container/compose-cap-add-dangerous');
+    assert.equal(found.length, 1, cap);
+    assert.equal(found[0].line, 5, cap);
+    assert.equal(found[0].column, 9, cap);
+    assert.equal(found[0].severity, 'error');
+    assert.equal(found[0].cwe, 'CWE-250');
+    assert.equal(found[0].docsUrl, 'docs/rules.md#containercompose-cap-add-dangerous');
+    assert.match(found[0].message, new RegExp(cap));
+  }
+});
+
+test('container/compose-cap-add-dangerous handles CAP_ prefix, case, flow lists and defaults', async (t) => {
+  const result = await composeScan(
+    t,
+    composeService([
+      '    cap_add: [cap_sys_admin, "CAP_NET_ADMIN", "${EXTRA_CAP:-sys_ptrace}"]',
+    ]),
+  );
+  const found = byRule(result, 'container/compose-cap-add-dangerous');
+  assert.equal(found.length, 3);
+  assert.deepEqual(
+    found.map((entry) => entry.line),
+    [4, 4, 4],
+  );
+  assert.match(found[0].message, /SYS_ADMIN/);
+  assert.match(found[1].message, /NET_ADMIN/);
+  assert.match(found[2].message, /SYS_PTRACE/);
+});
+
+test('container/compose-cap-add-dangerous follows merge keys and deduplicates shared anchors', async (t) => {
+  const result = await composeScan(
+    t,
+    [
+      'x-base: &base',
+      '  cap_add:',
+      '    - SYS_ADMIN',
+      'services:',
+      '  web:',
+      '    <<: *base',
+      '    image: example/web:1.0.0',
+      '  worker:',
+      '    <<: *base',
+      '    image: example/worker:1.0.0',
+    ].join('\n'),
+  );
+  const found = byRule(result, 'container/compose-cap-add-dangerous');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].line, 3);
+  assert.equal(found[0].column, 7);
+});
+
+test('container/compose-cap-add-dangerous honors a service override of a merged cap_add', async (t) => {
+  const result = await composeScan(
+    t,
+    [
+      'x-base: &base',
+      '  cap_add:',
+      '    - SYS_ADMIN',
+      'services:',
+      '  web:',
+      '    <<: *base',
+      '    image: example/web:1.0.0',
+      '    cap_add: [NET_BIND_SERVICE]',
+    ].join('\n'),
+  );
+  assert.equal(byRule(result, 'container/compose-cap-add-dangerous').length, 0);
+});
+
+test('container/compose-cap-add-dangerous ignores near misses, extension blocks and nested keys', async (t) => {
+  const result = await composeScan(
+    t,
+    [
+      'x-note:',
+      '  cap_add:',
+      '    - ALL',
+      'services:',
+      '  app:',
+      '    image: example/app:1.0.0',
+      '    # cap_add: [SYS_ADMIN]',
+      '    cap_drop: [ALL]',
+      '    cap_add: [NET_BIND_SERVICE]',
+      '    labels:',
+      '      cap_add: [SYS_MODULE]',
+    ].join('\n'),
+  );
+  assert.equal(byRule(result, 'container/compose-cap-add-dangerous').length, 0);
+});
+
+test('container/compose-cap-add-dangerous ignores non-compose YAML files', async (t) => {
+  const result = await scanTree(t, {
+    'config.yml': 'services:\n  app:\n    cap_add: [SYS_ADMIN]\n',
+  });
+  assert.equal(byRule(result, 'container/compose-cap-add-dangerous').length, 0);
+});
+
+test('container/compose-cap-add-dangerous honors nested and sequence merge overrides', async (t) => {
+  const nested = await composeScan(
+    t,
+    [
+      'x-base: &base',
+      '  cap_add: [SYS_ADMIN]',
+      'x-safe: &safe',
+      '  <<: *base',
+      '  cap_add: [NET_BIND_SERVICE]',
+      'services:',
+      '  web:',
+      '    <<: *safe',
+    ].join('\n'),
+  );
+  assert.equal(byRule(nested, 'container/compose-cap-add-dangerous').length, 0);
+
+  const sequence = await composeScan(
+    t,
+    [
+      'x-safe: &safe',
+      '  cap_add: [NET_BIND_SERVICE]',
+      'x-base: &base',
+      '  cap_add: [SYS_ADMIN]',
+      'services:',
+      '  web:',
+      '    <<: [*safe, *base]',
+    ].join('\n'),
+  );
+  assert.equal(byRule(sequence, 'container/compose-cap-add-dangerous').length, 0);
+});
+
+test('container/compose-cap-add-dangerous caps findings at 100 and reports finding-limit', async (t) => {
+  const caps = Array.from({ length: 105 }, () => '      - SYS_ADMIN');
+  const result = await composeScan(t, composeService(['    cap_add:', ...caps]));
+  assert.equal(byRule(result, 'container/compose-cap-add-dangerous').length, 100);
+  assert.ok(result.diagnostics.some((entry) => entry.code === 'finding-limit'));
+});
+
+test('container/compose-cap-add-dangerous memoizes long merge chains across many services', async (t) => {
+  const lines = ['x-m0: &m0 { cap_add: [SYS_ADMIN] }'];
+  for (let i = 1; i < 2000; i += 1) {
+    lines.push(`x-m${i}: &m${i} { <<: *m${i - 1} }`);
+  }
+  lines.push('services:');
+  for (let i = 0; i < 2000; i += 1) {
+    lines.push(`  s${i}: { <<: *m1999 }`);
+  }
+  const result = await composeScan(t, lines.join('\n'));
+  const found = byRule(result, 'container/compose-cap-add-dangerous');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].line, 1);
+});
+
+test('container/compose-cap-add-dangerous reads the rest of a service behind a YAML mistake', async (t) => {
+  const result = await composeScan(
+    t,
+    ['services:', '  app:', '    image: example/app:1.0.0', '      cap_add: [SYS_ADMIN]'].join('\n'),
+  );
+  const found = byRule(result, 'container/compose-cap-add-dangerous');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].line, 4);
+});
+
+test('container/compose-pid-ipc-host honors a service or an earlier merge that replaces the value', async (t) => {
+  const own = await composeScan(
+    t,
+    ['x-base: &base', '  pid: host', '  ipc: host', 'services:', '  app:', '    image: example/app:1.0.0', '    pid: service:other', '    ipc: private', '    <<: *base'].join('\n'),
+  );
+  assert.equal(byRule(own, 'container/compose-pid-ipc-host').length, 0);
+  const merged = (order) =>
+    composeScan(t, ['x-a: &a', '  ipc: private', 'x-b: &b', '  ipc: host', 'services:', '  app:', `    <<: [${order}]`].join('\n'));
+  assert.equal(byRule(await merged('*a, *b'), 'container/compose-pid-ipc-host').length, 0);
+  assert.equal(byRule(await merged('*b, *a'), 'container/compose-pid-ipc-host').length, 1);
+});
+
+const MUTABLE_BASE_RULE = 'container/mutable-base-image';
+const BASE_DIGEST = `sha256:${'a'.repeat(64)}`;
+
+test('container/mutable-base-image flags untagged, latest and floating channel base images', async (t) => {
+  const result = await dockerScan(
+    t,
+    [
+      'FROM ubuntu',
+      'FROM node:latest',
+      'FROM debian:stable',
+      'FROM alpine:edge',
+      'FROM node:nightly',
+      'FROM rust:canary',
+      'FROM ubuntu:LATEST',
+      'FROM registry.example.com:5000/ns/app:latest',
+      'FROM --platform=linux/amd64 node:latest AS build',
+    ].join('\n'),
+  );
+  const found = byRule(result, MUTABLE_BASE_RULE);
+  assert.deepEqual(
+    found.map((entry) => [entry.line, entry.column]),
+    [[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1], [7, 1], [8, 1], [9, 1]],
+  );
+  assert.equal(found[0].severity, 'warning');
+  assert.equal(found[0].cwe, 'CWE-1357');
+  assert.match(found[0].message, /Base image "ubuntu" has no tag/);
+  assert.match(found[1].message, /Base image "node:latest" uses the latest tag/);
+  assert.match(found[2].message, /Base image "debian:stable" uses the floating "stable" tag/);
+  assert.match(found[6].message, /Base image "ubuntu:LATEST" uses the latest tag/);
+  assert.match(found[7].message, /Base image "registry\.example\.com:5000\/ns\/app:latest" uses the latest tag/);
+  for (const entry of found) assert.match(entry.message, /@sha256 digest/);
+});
+
+test('container/mutable-base-image accepts version tags, dated tags and digests', async (t) => {
+  const result = await dockerScan(
+    t,
+    [
+      'FROM node:20.11.1-bookworm-slim',
+      'FROM registry.example.com:5000/ns/app:1.2.3',
+      'FROM debian:stable-20240101',
+      `FROM alpine@${BASE_DIGEST}`,
+      `FROM node:latest@${BASE_DIGEST}`,
+      '# FROM ubuntu',
+    ].join('\n'),
+  );
+  assert.equal(byRule(result, MUTABLE_BASE_RULE).length, 0);
+});
+
+test('container/mutable-base-image skips scratch, earlier stage aliases and variables', async (t) => {
+  const result = await dockerScan(
+    t,
+    [
+      'ARG BASE=ubuntu',
+      'ARG TAG=latest',
+      'FROM scratch',
+      'FROM SCRATCH AS empty',
+      'FROM empty AS final_empty',
+      'FROM node:20 AS Build',
+      'FROM build AS runtime',
+      'FROM $BASE AS dynamic',
+      'FROM dynamic AS after_dynamic',
+      'FROM ${BASE}',
+      'FROM node:${TAG}',
+    ].join('\n'),
+  );
+  assert.equal(byRule(result, MUTABLE_BASE_RULE).length, 0);
+});
+
+test('container/mutable-base-image flags self-referenced and tagged stage names', async (t) => {
+  const selfRef = await dockerScan(t, 'FROM build AS build');
+  const selfFound = byRule(selfRef, MUTABLE_BASE_RULE);
+  assert.equal(selfFound.length, 1);
+  assert.equal(selfFound[0].line, 1);
+  assert.match(selfFound[0].message, /Base image "build" has no tag/);
+
+  const tagged = await dockerScan(t, ['FROM node:20 AS build', 'FROM build:latest'].join('\n'));
+  const taggedFound = byRule(tagged, MUTABLE_BASE_RULE);
+  assert.equal(taggedFound.length, 1);
+  assert.equal(taggedFound[0].line, 2);
+  assert.match(taggedFound[0].message, /Base image "build:latest" uses the latest tag/);
+});
+
+test('container/mutable-base-image caps findings at 100 and reports finding-limit', async (t) => {
+  const stages = Array.from({ length: 105 }, () => 'FROM ubuntu');
+  const result = await dockerScan(t, stages.join('\n'));
+  assert.equal(byRule(result, MUTABLE_BASE_RULE).length, 100);
+  assert.ok(result.diagnostics.some((entry) => entry.code === 'finding-limit'));
+});
+
+test('container/compose-apparmor-unconfined flags apparmor:unconfined in security_opt', async (t) => {
+  const result = await composeScan(t, composeService(['    security_opt:', '      - apparmor:unconfined']));
+  const found = byRule(result, 'container/compose-apparmor-unconfined');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].line, 5);
+  assert.equal(found[0].severity, 'error');
+  assert.equal(found[0].cwe, 'CWE-250');
+  assert.match(found[0].message, /apparmor:unconfined/);
+});
+
+test('container/compose-apparmor-unconfined handles quoted, flow and case-insensitive forms', async (t) => {
+  const result = await composeScan(
+    t,
+    composeService(['    security_opt: ["apparmor:unconfined", \'APPARMOR=UNCONFINED\', apparmor:UNCONFINED]']),
+  );
+  const found = byRule(result, 'container/compose-apparmor-unconfined');
+  assert.equal(found.length, 3);
+  for (const entry of found) {
+    assert.equal(entry.line, 4);
+    assert.equal(entry.severity, 'error');
+  }
+});
+
+test('container/compose-apparmor-unconfined ignores safe security_opt values and comments', async (t) => {
+  const result = await composeScan(
+    t,
+    composeService([
+      '    security_opt:',
+      '      - no-new-privileges:true',
+      '      - apparmor:docker-default',
+      '      # - apparmor:unconfined',
+      '      - "seccomp:unconfined" # apparmor:unconfined',
+    ]),
+  );
+  assert.equal(byRule(result, 'container/compose-apparmor-unconfined').length, 0);
+});
+
+test('container/compose-apparmor-unconfined ignores non-compose YAML files', async (t) => {
+  const result = await scanTree(t, {
+    'config.yml': 'services:\n  app:\n    security_opt:\n      - apparmor:unconfined\n',
+  });
+  assert.equal(byRule(result, 'container/compose-apparmor-unconfined').length, 0);
+});
+
+test('container/compose-apparmor-unconfined follows merge keys and honors service overrides', async (t) => {
+  const merged = await composeScan(
+    t,
+    [
+      'x-base: &base',
+      '  security_opt:',
+      '    - apparmor:unconfined',
+      'services:',
+      '  app:',
+      '    <<: *base',
+      '    image: example/app:1.0.0',
+    ].join('\n'),
+  );
+  const mergedFindings = byRule(merged, 'container/compose-apparmor-unconfined');
+  assert.equal(mergedFindings.length, 1);
+  assert.equal(mergedFindings[0].line, 3);
+
+  const overridden = await composeScan(
+    t,
+    [
+      'x-base: &base',
+      '  security_opt:',
+      '    - apparmor:unconfined',
+      'services:',
+      '  app:',
+      '    <<: *base',
+      '    image: example/app:1.0.0',
+      '    security_opt:',
+      '      - no-new-privileges:true',
+    ].join('\n'),
+  );
+  assert.equal(byRule(overridden, 'container/compose-apparmor-unconfined').length, 0);
+});
+
+test('container/compose-apparmor-unconfined reads the default of a Compose variable', async (t) => {
+  const result = await composeScan(
+    t,
+    composeService(['    security_opt:', "      - '${APPARMOR:-apparmor:unconfined}'", "      - '${PROFILE:-apparmor:docker-default}'"]),
+  );
+  assert.deepEqual(byRule(result, 'container/compose-apparmor-unconfined').map((entry) => entry.line), [5]);
 });
