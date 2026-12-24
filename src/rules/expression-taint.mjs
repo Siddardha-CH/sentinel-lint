@@ -3852,7 +3852,9 @@ function analyzeTokens(tokens, state, events, outerContext) {
       if (!functionPositionals.has(key)) functionPositionals.set(key, new Map());
       ownPositionals = functionPositionals.get(key);
     }
-    const visible = command.inFunctionBody ? { get: (name) => (POSITIONAL_RE.test(name) ? ownPositionals.get(name) : state.get(name)) } : state;
+    const visible = command.inFunctionBody
+      ? { get: (name) => (POSITIONAL_RE.test(name) ? ownPositionals.get(name) : state.get(name)), getFile: (name) => state.getFile(name) }
+      : state;
     const preCommandState = new PreCommandState(visible);
     const keep = (name) => preCommandState.keep(name);
     if (
