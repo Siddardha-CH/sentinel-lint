@@ -214,3 +214,70 @@ test('supply-chain/npmrc-strict-ssl-off ignores comments, https and environment 
   });
   assert.equal(byRule(result, 'supply-chain/npmrc-strict-ssl-off').length, 0);
 });
+
+const PIP_RULE = 'supply-chain/pip-trusted-host';
+
+test('pip trusted hosts report exact option positions and CWE', async (t) => {
+  const result = await scanTree(t, {
+    'requirements-dev.txt': '# comment\n  --trusted-host packages.example.test\n--trusted-host=other.example.test\n',
+    'config/pip.conf': '[global]\n  trusted-host = packages.example.test\n[install]\ntrusted-host: other.example.test\n',
+  });
+  const findings = byRule(result, PIP_RULE);
+  assert.deepEqual(findings.map(({ file, line, column }) => [file, line, column]), [
+    ['config/pip.conf', 2, 3], ['config/pip.conf', 4, 1],
+    ['requirements-dev.txt', 2, 3], ['requirements-dev.txt', 3, 1],
+  ]);
+  for (const finding of findings) {
+    assert.equal(finding.severity, 'error');
+    assert.equal(finding.cwe, 'CWE-295');
+    assert.match(finding.message, /certificate verification/);
+  }
+});
+
+test('pip trusted hosts ignore comments, option values and nearby clean forms', async (t) => {
+  const result = await scanTree(t, {
+    'requirements.txt': [
+      '# --trusted-host packages.example.test',
+      '--index-url https://packages.example.test/simple',
+      'demo==1.2.3 # --trusted-host ignored.example.test',
+      '--find-links "--trusted-host=not-an-option"',
+      '--trusted-hostname packages.example.test',
+      '--trusted-host=',
+      '--trusted-host',
+      '',
+    ].join('\n'),
+    'pip.conf': '[global]\n# trusted-host = packages.example.test\n; trusted-host = other.example.test\ncert = ca.pem\nindex-url = https://packages.example.test/simple\ntrusted-hostname = packages.example.test\ntrusted-host =\n',
+    'notes.txt': '--trusted-host packages.example.test\n',
+    'setup.cfg': '[global]\ntrusted-host = packages.example.test\n',
+  });
+  assert.deepEqual(byRule(result, PIP_RULE), []);
+});
+
+test('pip options support quoted values, CRLF and line continuations', async (t) => {
+  const result = await scanTree(t, {
+    'nested/requirements-prod.txt': '--trusted-host \\\r\n  "packages.example.test"\r\n',
+    'pip.conf': '[global]\ntrusted-host =\n    packages.example.test\n    other.example.test\n',
+  });
+  const findings = byRule(result, PIP_RULE);
+  assert.equal(findings.length, 2);
+  assert.deepEqual(findings.map(({ line, column }) => [line, column]), [[1, 1], [2, 1]]);
+});
+
+test('pip configuration requires a section and respects multiline values', async (t) => {
+  const result = await scanTree(t, {
+    'pip.conf': 'trusted-host = outside.example.test\n[global]\nfind-links =\n    trusted-host = literal.example.test\nTRUSTED-HOST = packages.example.test\n',
+  });
+  assert.deepEqual(byRule(result, PIP_RULE).map(({ line, column }) => [line, column]), [[5, 1]]);
+});
+
+test('pip trusted hosts cap findings deterministically', async (t) => {
+  for (const name of ['requirements.txt', 'pip.conf']) {
+    const content = name === 'pip.conf'
+      ? '[global]\n' + 'trusted-host = packages.example.test\n'.repeat(120)
+      : '--trusted-host packages.example.test\n'.repeat(120);
+    const result = await scanTree(t, { [name]: content });
+    const findings = byRule(result, PIP_RULE);
+    assert.equal(findings.length, 100);
+    assert.equal(findings[99].line, name === 'pip.conf' ? 101 : 100);
+  }
+});

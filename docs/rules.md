@@ -865,6 +865,37 @@ reference such as `${NPM_REGISTRY}` is not reported, because its value is not in
 the file. Registry URLs are never repeated in the message, since they can hold
 credentials.
 
+## supply-chain/pip-trusted-host
+
+- Severity: `error`
+- CWE: CWE-295
+- Files: `**/requirements*.txt`, `**/pip.conf`
+
+Reports nonempty `--trusted-host HOST` and `--trusted-host=HOST` options in
+requirements files, and `trusted-host` entries in pip configuration sections.
+These options let pip accept a package host without valid HTTPS certificate
+verification, allowing an attacker on the network path to replace packages.
+Remove the option, use HTTPS, and configure `cert` for a private certificate
+authority instead.
+
+```text
+# Finding in requirements.txt:
+--trusted-host packages.example.test
+# Clean:
+--index-url https://packages.example.test/simple
+demo==1.2.3
+```
+
+In `pip.conf`, `[global]` followed by `trusted-host = packages.example.test`
+is a finding. `cert = ca.pem` is clean. Requirements comments, quoted option
+values and continued lines are handled; pip configuration comments and indented
+multiline values are respected. A multiline trusted-host value produces one
+finding at its key. Findings point at the option or configuration key, omit host
+values, and are capped at 100 per file. This rule inspects configuration text;
+it does not resolve included files or environment variables, or infer which pip
+command will use a configuration section. Plain HTTP index URLs are outside
+this certificate-verification rule's scope.
+
 ## Adding a rule
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md) for the contract and
