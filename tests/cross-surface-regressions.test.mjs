@@ -116,6 +116,101 @@ test('regression: bash array assignments store data instead of making commands',
   assert.equal(evaluated[0].kind, 'dangerous-consumer');
 });
 
+test('regression: shells that read scripts from here-strings are reported', () => {
+  for (const script of [
+    'bash <<< "$TAINTED"',
+    'sh <<< "$TAINTED"',
+    'bash <<<$TAINTED',
+    'sh -s <<< "$TAINTED"',
+    'bash -s <<< "$TAINTED"',
+    'source /dev/stdin <<< "$TAINTED"',
+    '. /dev/stdin <<< "$TAINTED"',
+    'env bash <<< "$TAINTED"',
+    'sudo sh <<< "$TAINTED"',
+    'bash 0<<< "$TAINTED"',
+    'bash <<< "$TAINTED" > result.txt',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, 'shell-input', script);
+  }
+
+  for (const script of [
+    'bash -c \'echo fixed\' <<< "$TAINTED"',
+    'bash script.sh <<< "$TAINTED"',
+    'cat <<< "$TAINTED"',
+    'jq -r .x <<< "$TAINTED"',
+  ]) {
+    assert.equal(events(script).length, 0, script);
+  }
+
+  const copy = events('COPY="$TAINTED"\nbash <<< "$COPY"');
+  assert.equal(copy.length, 1);
+  assert.equal(copy[0].kind, 'shell-input');
+  assert.equal(copy[0].copied, true);
+  const printed = events('bash <<< "$(printf %s "$TAINTED")"');
+  assert.equal(printed.length, 1);
+  assert.equal(printed[0].kind, 'shell-input');
+});
+
+test('regression: here-string input taints read and mapfile target names', () => {
+  for (const script of [
+    'read x <<< "$TAINTED"\neval "$x"',
+    'read -r x <<< "$TAINTED"\neval "$x"',
+    'read <<< "$TAINTED"\neval "$REPLY"',
+    'read -a pieces <<< "$TAINTED"\neval "$pieces"',
+    'mapfile lines <<< "$TAINTED"\neval "$lines"',
+    'readarray lines <<< "$TAINTED"\neval "$lines"',
+    'while read -r x; do eval "$x"; done <<< "$TAINTED"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, 'dangerous-consumer', script);
+  }
+
+  const arithmetic = events('read x <<< "$TAINTED"\necho $((x + 1))');
+  assert.equal(arithmetic.length, 1);
+  assert.equal(arithmetic[0].kind, 'test-expansion');
+  assert.equal(events('read x <<< fixed\neval "$x"').length, 0);
+});
+
+test('regression: only the first word of a whole array command names the command', () => {
+  for (const script of [
+    'a=(one "$TAINTED")\n"${a[@]}"',
+    'a=(one "$TAINTED")\n${a[@]}',
+    'a=(one "$TAINTED")\n${a[0]}',
+    'a=(one "$TAINTED")\na+=(two)\n"${a[@]}"',
+    'a[0]=one\na[1]="$TAINTED"\n"${a[@]}"',
+  ]) {
+    assert.equal(events(script).length, 0, script);
+  }
+
+  for (const [script, kind] of [
+    ['a=("$TAINTED" one)\n"${a[@]}"', 'command-word'],
+    ['a[0]="$TAINTED"\n"${a[@]}"', 'command-word'],
+    ['a=(bash -c "$TAINTED")\n"${a[@]}"', 'dangerous-consumer'],
+    ['a=(eval "$TAINTED")\n"${a[@]}"', 'dangerous-consumer'],
+    ['a=(sh -c "$TAINTED" x)\n"${a[@]}"', 'dangerous-consumer'],
+    ['a=(env bash -c "$TAINTED")\n"${a[@]}"', 'dangerous-consumer'],
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, kind, script);
+  }
+});
+
+test('regression: uncertain array element order keeps whole array command reports', () => {
+  for (const script of [
+    'a=($TAINTED)\n"${a[@]}"',
+    'COPY="$TAINTED"\na=($COPY fixed)\n"${a[@]}"',
+    'b=(one "$TAINTED")\na=(${b[@]})\n"${a[@]}"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, 'command-word', script);
+  }
+});
+
 test('regression: shell wrappers and combined shell flags resolve to the shell code operand', () => {
   for (const script of [
     'env sh -ec "$TAINTED"',
