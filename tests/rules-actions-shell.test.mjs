@@ -36,6 +36,64 @@ async function accepts(t, scripts, options) {
   for (const script of scripts) assert.equal(await count(t, script, options), 0, script);
 }
 
+test('actions/expression-dataflow accepts constrained boolean and number workflow inputs', async (t) => {
+  const typedWorkflow = (trigger, inputType, expression) => [
+    'on:',
+    `  ${trigger}:`,
+    '    inputs:',
+    '      mode:',
+    `        type: ${inputType}`,
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - env:',
+    `          T: \${{ ${expression} }}`,
+    '        run: eval "$T"',
+    '',
+  ].join('\n');
+
+  for (const [trigger, inputType, expression] of [
+    ['workflow_dispatch', 'boolean', 'inputs.mode'],
+    ['workflow_dispatch', 'number', 'github.event.inputs.mode'],
+    ['workflow_call', 'boolean', 'inputs.mode'],
+    ['workflow_call', 'number', 'inputs.mode'],
+  ]) {
+    const result = await scanTree(t, { [WORKFLOW]: typedWorkflow(trigger, inputType, expression) });
+    assert.equal(byRule(result, 'actions/expression-dataflow').length, 0, `${trigger} ${inputType}`);
+  }
+
+  for (const [trigger, inputType, expression] of [
+    ['workflow_dispatch', 'string', 'inputs.mode'],
+    ['workflow_dispatch', 'choice', 'inputs.mode'],
+    ['workflow_call', 'string', 'inputs.mode'],
+  ]) {
+    const result = await scanTree(t, { [WORKFLOW]: typedWorkflow(trigger, inputType, expression) });
+    assert.equal(byRule(result, 'actions/expression-dataflow').length, 1, `${trigger} ${inputType}`);
+  }
+});
+
+test('actions/expression-dataflow does not widen typed input suppression beyond workflows that only run manually or as reusable workflows', async (t) => {
+  const mixed = [
+    'on:',
+    '  push:',
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      mode:',
+    '        type: boolean',
+    'jobs:',
+    '  a:',
+    '    runs-on: ubuntu-latest',
+    '    steps:',
+    '      - env:',
+    '          T: ${{ inputs.mode }}',
+    '        run: eval "$T"',
+    '',
+  ].join('\n');
+  const result = await scanTree(t, { [WORKFLOW]: mixed });
+  assert.equal(byRule(result, 'actions/expression-dataflow').length, 1);
+});
+
 test('actions/expression-dataflow keeps the strongest of several uses in a copy', async (t) => {
   await reports(t, [
     'w=$(gh api "x/$T" --jq .id)\nx="$w$T"\n[[ $x -eq 1 ]]',

@@ -9,7 +9,7 @@
 
 import { defineRule } from '../rule-api.mjs';
 import { analyzeShellTaint } from './expression-taint.mjs';
-import { describeExpression, findExpressions } from './expressions.mjs';
+import { describeExpression, findExpressions, isUntrustedPath } from './expressions.mjs';
 import { collectShellUnits, scriptLines } from './run-script.mjs';
 import { mapEntries, resolveNode, scalarNode as yamlScalarNode, scalarOffset } from './yaml-reader.mjs';
 import { describeScript, posixShellScope, readWorkflow, reportWorkflowDiagnostics, sourcePositionAt } from './workflow-steps.mjs';
@@ -162,6 +162,50 @@ const githubScriptInjection = defineRule({
   },
 });
 
+const CONSTRAINED_INPUT_TYPES = new Set(['boolean', 'number']);
+const MAX_ENV_EVIDENCE_PATHS = 64;
+
+/**
+ * Inputs whose declared workflow type cannot carry shell text. This is kept
+ * narrow on purpose: only boolean and number, only in repository workflows,
+ * and only when every trigger is workflow_dispatch or workflow_call. Choice is
+ * not treated as constrained because the public GitHub documentation does not
+ * state that every dispatch path rejects values outside its options.
+ */
+function constrainedWorkflowInputs(model, path) {
+  const safe = new Set();
+  if (!/(?:^|\/)\.github\/workflows\/[^/]+\.ya?ml$/i.test(path)) return safe;
+  const control = model.control;
+  const triggers = [...(control?.triggerNames ?? [])];
+  if (triggers.length === 0 || triggers.some((name) => name !== 'workflow_dispatch' && name !== 'workflow_call')) return safe;
+  const names = new Set([...(control.dispatchInputs?.keys() ?? []), ...(control.callInputs?.keys() ?? [])]);
+  for (const name of names) {
+    let constrained = false;
+    let unsafe = false;
+    for (const trigger of triggers) {
+      const declarations = trigger === 'workflow_dispatch' ? control.dispatchInputs : control.callInputs;
+      if (!declarations.has(name)) continue;
+      const type = declarations.get(name);
+      if (CONSTRAINED_INPUT_TYPES.has(type)) constrained = true;
+      else unsafe = true;
+    }
+    if (constrained && !unsafe) safe.add(name);
+  }
+  return safe;
+}
+
+function constrainedInputPath(path, constrained) {
+  if (path[0] === 'inputs') return path.length === 2 && constrained.has(path[1]);
+  return path[0] === 'github' && path[1] === 'event' && path[2] === 'inputs' && path.length === 4 && constrained.has(path[3]);
+}
+
+/** True when every untrusted path behind an env value is one of the constrained inputs. */
+function envOnlyReadsConstrainedInputs(entry, constrained) {
+  const paths = entry?.paths;
+  if (!Array.isArray(paths) || paths.length === 0 || paths.length >= MAX_ENV_EVIDENCE_PATHS) return false;
+  return paths.every((path) => !isUntrustedPath(path) || constrainedInputPath(path, constrained));
+}
+
 const expressionDataflow = defineRule({
   id: 'actions/expression-dataflow',
   title: 'Untrusted step env data is expanded unsafely in a shell script',
@@ -179,6 +223,7 @@ const expressionDataflow = defineRule({
     reportWorkflowDiagnostics(ctx, model);
     const findings = [];
     const analyzed = new Set();
+    const constrainedInputs = constrainedWorkflowInputs(model, ctx.path);
 
     for (const step of model.steps) {
       if (step.run === null || step.duplicateRun || step.duplicateEnv) continue;
@@ -189,7 +234,9 @@ const expressionDataflow = defineRule({
       const seenNames = new Set();
       for (const entry of step.env) {
         if (seenNames.has(entry.name)) continue;
-        if (!step.scope.get(entry.name.toLowerCase())?.untrusted) continue;
+        const scoped = step.scope.get(entry.name.toLowerCase());
+        if (!scoped?.untrusted) continue;
+        if (envOnlyReadsConstrainedInputs(scoped, constrainedInputs)) continue;
         seenNames.add(entry.name);
         tainted.push(entry);
       }
