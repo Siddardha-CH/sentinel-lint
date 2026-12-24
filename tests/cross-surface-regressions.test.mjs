@@ -91,6 +91,14 @@ test('regression: shell redirection targets are analyzed as path operands', () =
   assert.equal(found[0].kind, 'redirection-target');
 });
 
+test('regression: bash here-string input is not treated as a redirection path', () => {
+  assert.equal(events('jq -r .x <<< "$TAINTED"').length, 0);
+  const found = events('cat <<< fixed > "$TAINTED"');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].kind, 'redirection-target');
+  assert.equal(found[0].consumer, '>');
+});
+
 test('regression: shell wrappers and combined shell flags resolve to the shell code operand', () => {
   for (const script of [
     'env sh -ec "$TAINTED"',

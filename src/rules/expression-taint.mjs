@@ -634,6 +634,15 @@ function dropRedirectionFdPrefix(command, operatorToken) {
   if (text !== null && /^[0-9]+$/.test(text)) command.words.pop();
 }
 
+function isHereStringTarget(command, index, item) {
+  if (item.type !== 'redirection-target' || item.operator !== '<') return false;
+  const first = command[index - 2];
+  const second = command[index - 1];
+  return first?.type === 'redirection-operator' && first.token.operator === '<<' &&
+    second?.type === 'redirection-operator' && second.token.operator === '<' &&
+    first.token.end === second.token.start;
+}
+
 function compoundHeredocOwner(words) {
   if (words.length === 0) return true;
   const first = words.find((word) => assignmentInfo(word) === null);
@@ -2037,7 +2046,7 @@ function outputTaint({ tokens, unread }, state, context, depth) {
     for (const [index, item] of command.entries()) {
       const use = uses.get(item.word ?? item.token) ?? null;
       if (use === null) continue;
-      const hereString = item.type === 'redirection-operator' || item.type === 'redirection-target' && item.operator === '<' && command[index - 2]?.token?.operator === '<<';
+      const hereString = item.type === 'redirection-operator' || isHereStringTarget(command, index, item);
       if (hereString) fromInput = strongerUse(fromInput, use);
       else fromArguments = strongerUse(fromArguments, item.type === 'word' ? use : { ...use, level: 'full' });
     }
@@ -2769,7 +2778,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
     const script = scriptSource(command, words, tokens, context);
     if (script !== null) reportOutput(script, preCommandState, events, context, script.consumer);
 
-    for (const item of command) {
+    for (const [commandIndex, item] of command.entries()) {
       if (item.type === 'redirection-operator') continue;
       const word = item.word;
       const wordIndex = item.type === 'word' ? wordIndexes.get(word) ?? -1 : -1;
@@ -2782,7 +2791,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
             if (use !== null) addEvent(events, { ...part, name: use.part.name }, use.provenance, 'redirection-target', item.operator);
             continue;
           }
-          if (part.name === undefined || item.operator === '<<' || item.operator === '<<-') continue;
+          if (part.name === undefined || item.operator === '<<' || item.operator === '<<-' || isHereStringTarget(command, commandIndex, item)) continue;
           const provenance = preCommandState.get(part.name);
           if (provenance !== undefined) addEvent(events, part, provenance, 'redirection-target', item.operator);
         }
