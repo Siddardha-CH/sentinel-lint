@@ -178,8 +178,6 @@ test('regression: only the first word of a whole array command names the command
   for (const script of [
     'a=(one "$TAINTED")\n"${a[@]}"',
     'a=(one "$TAINTED")\n${a[0]}',
-    'a=(one "$TAINTED")\na+=(two)\n"${a[@]}"',
-    'a[0]=one\na[1]="$TAINTED"\n"${a[@]}"',
     'first=one\na=($first "$TAINTED")\n"${a[@]}"',
     'b=(one)\na=("${b[@]}" "$TAINTED")\n"${a[@]}"',
   ]) {
@@ -188,6 +186,8 @@ test('regression: only the first word of a whole array command names the command
 
   for (const [script, kind] of [
     ['a=("$TAINTED" one)\n"${a[@]}"', 'command-word'],
+    ['a=(one "$TAINTED")\na+=(two)\n"${a[@]}"', 'command-word'],
+    ['a[0]=one\na[1]="$TAINTED"\n"${a[@]}"', 'command-word'],
     ['a=(one "$TAINTED")\n${a[@]}', 'command-word'],
     ['a[0]="$TAINTED"\n"${a[@]}"', 'command-word'],
     ['first=""\na=($first "$TAINTED")\n"${a[@]}"', 'command-word'],
@@ -3072,4 +3072,136 @@ test('regression round12: incomplete container parse completeness unions identit
       row.id,
     );
   }
+});
+
+test('regression: exec runs exact array commands and direct shell operands', () => {
+  for (const [script, kind] of [
+    ['a=(bash -c "$TAINTED")\nexec "${a[@]}"', 'dangerous-consumer'],
+    ['a=(sh -c "$TAINTED")\nexec "${a[@]}"', 'dangerous-consumer'],
+    ['a=(env bash -c "$TAINTED")\nexec "${a[@]}"', 'dangerous-consumer'],
+    ['a=(bash -c "$TAINTED" x)\nexec "${a[@]}"', 'dangerous-consumer'],
+    ['a=("$TAINTED")\nexec "${a[@]}"', 'command-word'],
+    ['a=("$TAINTED" one)\nexec "${a[@]}"', 'command-word'],
+    ['a=(bash -c "$TAINTED")\nexec -c "${a[@]}"', 'dangerous-consumer'],
+    ['a=(bash -c "$TAINTED")\nexec -a name "${a[@]}"', 'dangerous-consumer'],
+    ['a=(bash -c "$TAINTED")\ncommand exec "${a[@]}"', 'dangerous-consumer'],
+    ['exec bash -c "$TAINTED"', 'dangerous-consumer'],
+    ['exec sh -c "$TAINTED"', 'dangerous-consumer'],
+    ['exec eval "$TAINTED"', 'dangerous-consumer'],
+    ['exec -c bash -c "$TAINTED"', 'dangerous-consumer'],
+    ['exec -a name bash -c "$TAINTED"', 'dangerous-consumer'],
+    ['command exec bash -c "$TAINTED"', 'dangerous-consumer'],
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, kind, script);
+  }
+});
+
+test('regression: set inside a function writes the function arguments', () => {
+  for (const script of [
+    'f() { a=("$TAINTED"); set -- "${a[@]}"; "$1"; }; f',
+    'f() { a=("$TAINTED"); set -- "${a[@]}"; eval "$1"; }; f',
+    'f() { a=("$TAINTED"); set -- one "${a[@]}"; "$2"; }; f',
+    'f() { a=("$TAINTED"); set -- "${a[@]}"; "$@"; }; f',
+    'f() { set -- "$TAINTED"; "$@"; }; f',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+  }
+});
+
+test('regression: writes to an array end its exact element model', () => {
+  for (const script of [
+    'declare -a a=(one)\nread -a a <<< "$TAINTED"\neval "${a[0]}"',
+    'declare -a a=(one)\nIFS= read -a a <<< "$TAINTED"\neval "${a[0]}"',
+    'declare -a a=(one)\nmapfile a <<< "$TAINTED"\neval "${a[0]}"',
+    'declare -a a=(one)\nreadarray a <<< "$TAINTED"\neval "${a[0]}"',
+    'declare -a a=(one)\nprintf -v \'a[0]\' %s "$TAINTED"\neval "${a[0]}"',
+    'declare -a a=(one)\na[0]="$TAINTED"\neval "${a[0]}"',
+    'declare -a a=(one)\na+=("$TAINTED")\neval "${a[1]}"',
+    'declare -a a=(one)\nif [ -n "$C" ]; then read -a a <<< "$TAINTED"; fi\neval "${a[0]}"',
+    'declare -a a=(one)\nwhile [ -n "$C" ]; do read -a a <<< "$TAINTED"; done\neval "${a[0]}"',
+    'declare -a a=(one)\ndeclare a="$TAINTED"\neval "${a[0]}"',
+    'declare -a a=(one)\nfor a in "$TAINTED"; do :; done\neval "${a[0]}"',
+    'f() { read -a a <<< "$TAINTED"; }\na=(one)\nf\neval "${a[0]}"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, 'dangerous-consumer', script);
+  }
+});
+
+test('regression: here-strings on file descriptors feed reads and shells', () => {
+  for (const script of [
+    'exec 3<<< "$TAINTED"\nread -u 3 x\neval "$x"',
+    'exec 4<<< "$TAINTED"\nread -u 4 x\neval "$x"',
+    'exec 3<<< "$TAINTED"\nbash -s <&3',
+    'exec 3<<< "$TAINTED"\nsh <&3',
+    'exec 3<<< "$TAINTED"\n. /dev/fd/3',
+    'while read -u 3 x; do eval "$x"; done 3<<< "$TAINTED"',
+    'exec 3<<< "$TAINTED"\nwhile read -u 3 x; do eval "$x"; done',
+    'exec 3<<< "$TAINTED"\nmapfile -u 3 arr\neval "${arr[0]}"',
+    'exec 3<<< "$TAINTED"\nreadarray -u 3 arr\neval "${arr[0]}"',
+    'exec 3<<< "$TAINTED"\ncat <&3 > out\neval "$(cat out)"',
+    'cat <<< "$TAINTED" > f\nexec 3< f\nbash <&3',
+    'cat <<< "$TAINTED" > f\nbash f',
+    'exec {fd}<<< "$TAINTED"\nbash <&$fd',
+    'exec 3<<< "$TAINTED"\nfd=3\nread -u "$fd" x\neval "$x"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+  }
+});
+
+test('regression: dynamic read targets and options still carry here-string input', () => {
+  for (const script of [
+    'target=x\nread "$target" <<< "$TAINTED"\neval "$x"',
+    'target=x\nread -r "$target" <<< "$TAINTED"\neval "$x"',
+    'opts=-r\nread $opts x <<< "$TAINTED"\neval "$x"',
+    'arrname=arr\nread -a "$arrname" <<< "$TAINTED"\neval "${arr[0]}"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+  }
+});
+
+test('regression: untrusted input chooses a select menu word', () => {
+  for (const script of [
+    'select x in "echo ok" "p"; do eval "$x"; done <<< "$TAINTED"',
+    'select x in "echo ok" "bash -c p"; do eval "$x"; done <<< "$TAINTED"',
+    'select x in "echo ok" "p"; do "$x"; done <<< "$TAINTED"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+  }
+});
+
+
+test('regression: printf -v array writes drop the exact model', () => {
+  const found = events('a=(one two)\nprintf -v a \'%s\' "$TAINTED"\neval "$a"');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].kind, 'dangerous-consumer');
+});
+
+test('regression: scalar assignment followed by array append keeps element zero', () => {
+  for (const script of [
+    'cmd="$TAINTED"\ncmd+=(--flag)\n"${cmd[@]}"',
+    'cmd="$TAINTED"\ncmd[1]=--flag\n"${cmd[@]}"',
+  ]) {
+    const found = events(script);
+    assert.equal(found.length, 1, script);
+    assert.equal(found[0].kind, 'command-word', script);
+  }
+});
+
+test('regression: associative array keys are string data', () => {
+  assert.equal(events('declare -A status=([ok]=0 [fail]=1)\necho "${status[$TAINTED]}"').length, 0);
+  assert.equal(events('a=(zero)\necho "${a[$TAINTED]}"').length, 1);
+});
+
+test('regression: one-line case arms stay conditional', () => {
+  const found = events('a="$TAINTED"\ncase "$MODE" in safe) a=safe ;; esac\neval "$a"');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].kind, 'dangerous-consumer');
 });
