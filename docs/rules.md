@@ -111,6 +111,13 @@ for a shell to run, as in `echo "$NAME" | bash`, `eval "$(echo "$NAME")"` and
 `bash <(echo "$NAME")`. Text quoted with `printf %q` or `@sh` of `jq` is
 accepted there.
 
+The input of a command counts as well. A here-string such as `<<< "$NAME"` is
+followed into `read`, `mapfile`, files, numbered descriptors, groups, loops,
+functions and the script of `bash -c`. It is accepted for programs that only read
+it as data, such as `jq`, `grep` or `python3 script.py`. It is reported for one
+that runs it, such as `python3` with no script or `ssh`, and for a program that
+sentinel-lint does not know.
+
 In `(( ))`, `$(( ))` and `let`, bash also reads a bare `NAME` and runs a command
 in a subscript of its value. That is reported, unless a program made the value.
 

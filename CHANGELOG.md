@@ -12,6 +12,15 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 
 - `actions/env-file-injection` no longer reports an expression that reads untrusted input but can only be fixed text, true or false. Contributed by [@thecodeworm](https://github.com/thecodeworm) in [#139](https://github.com/draarivpatel-ui/sentinel-lint/pull/139).
 - The pip rules read a comment with a backslash at its end the way pip does: behind an option it also hides the next line, and a line that is only a comment does not. Found by [@thecodeworm](https://github.com/thecodeworm).
+- `actions/expression-dataflow` no longer reads the word after a bash here-string operator `<<<` as a file redirection target. The word still counts as input when command output is copied.
+- `actions/expression-dataflow` no longer reads the values in a bash array assignment as commands. Their text still taints the array, so a later command word, eval or unquoted expansion is still reported.
+- `actions/self-hosted-runner-on-pr` now understands a job condition that can only be true for a schedule run, such as a comparison with the nonempty `github.event.schedule` value. Empty and unequal comparisons still do not count as guards.
+- `repo/tls-reject-unauthorized-false` no longer scans compile-only `*.test-d.ts` and `*.test-d.tsx` type tests. Runtime TypeScript and JavaScript are still scanned.
+- `actions/expression-dataflow` now reads the subject and alternatives of a shell `case` statement as match data. A bar between alternatives is no longer read as a pipeline, while commands in the selected branch and in substitutions are still followed.
+- `actions/expression-dataflow` now follows a here-string that a shell reads as its script, and one that fills the variables of `read`, `mapfile` or `readarray`, also through a numbered descriptor, a file, a loop, a group, a function or the script of `bash -c`. A here-string for a program that sentinel-lint does not know is still reported.
+- `actions/expression-dataflow` judges the words of an exactly known bash array command as the simple command they make. Only the first word names the command, while shell, eval and trap operands still count.
+- `actions/expression-dataflow` no longer reads workflow inputs declared as `boolean` as free shell text when the workflow runs only for `workflow_dispatch` or `workflow_call`, and those declared as `number` when it runs only for `workflow_call`. `github.event.inputs` still counts as free text.
+- `actions/expression-dataflow` now reads array subscripts as arithmetic and follows `builtin eval`. It keeps a conservative report when unset elements, slices, explicit keys or associative arrays make array order uncertain, and reads a parenthesized assignment with trailing text as a scalar.
 
 ## [0.9.0] - 2026-12-24
 
@@ -32,18 +41,6 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 This made a scan pass although a rule should have reported something.
 
 - A comment in JavaScript or Python ends at every line break of the language, also at a lone carriage return, U+2028 or U+2029. Before, the code after such a break was read as part of the comment, and no rule saw it.
-
-### Fixed
-
-- `actions/expression-dataflow` no longer reads the word after a bash here-string operator `<<<` as a file redirection target. The word still counts as input when command output is copied.
-- `actions/expression-dataflow` no longer reads the values in a bash array assignment as commands. Their text still taints the array, so a later command word, eval or unquoted expansion is still reported.
-- `actions/self-hosted-runner-on-pr` now understands a job condition that can only be true for a schedule run, such as a comparison with the nonempty `github.event.schedule` value. Empty and unequal comparisons still do not count as guards.
-- `repo/tls-reject-unauthorized-false` no longer scans compile-only `*.test-d.ts` and `*.test-d.tsx` type tests. Runtime TypeScript and JavaScript are still scanned.
-- `actions/expression-dataflow` now reads the subject and alternatives of a shell `case` statement as match data. A bar between alternatives is no longer read as a pipeline, while commands in the selected branch and in substitutions are still followed.
-- `actions/expression-dataflow` now follows a here-string that a shell reads as its script, and one that fills the variables of `read`, `mapfile` or `readarray`, including input redirected to a loop.
-- `actions/expression-dataflow` judges the words of an exactly known bash array command as the simple command they make. Only the first word names the command, while shell, eval and trap operands still count.
-- `actions/expression-dataflow` no longer reads workflow inputs declared as `boolean` or `number` as free shell text when the workflow runs only for `workflow_dispatch` or `workflow_call`.
-- `actions/expression-dataflow` now reads array subscripts as arithmetic and follows `builtin eval`. It keeps a conservative report when unset elements, slices, explicit keys or associative arrays make array order uncertain, and reads a parenthesized assignment with trailing text as a scalar.
 
 ## [0.8.1] - 2026-12-24
 
