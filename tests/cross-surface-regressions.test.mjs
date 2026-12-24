@@ -99,6 +99,23 @@ test('regression: bash here-string input is not treated as a redirection path', 
   assert.equal(found[0].consumer, '>');
 });
 
+test('regression: bash array assignments store data instead of making commands', () => {
+  for (const script of [
+    'arguments+=("$TAINTED")',
+    'arguments+=(one "$TAINTED")',
+    'arguments=("$TAINTED")',
+    'arguments+=(\n  one\n  "$TAINTED"\n)',
+  ]) {
+    assert.equal(events(script).length, 0, script);
+  }
+  const command = events('arguments+=("$TAINTED")\n$arguments --run');
+  assert.equal(command.length, 1);
+  assert.equal(command[0].kind, 'command-word');
+  const evaluated = events('arguments+=("$TAINTED")\neval "${arguments[@]}"');
+  assert.equal(evaluated.length, 1);
+  assert.equal(evaluated[0].kind, 'dangerous-consumer');
+});
+
 test('regression: shell wrappers and combined shell flags resolve to the shell code operand', () => {
   for (const script of [
     'env sh -ec "$TAINTED"',

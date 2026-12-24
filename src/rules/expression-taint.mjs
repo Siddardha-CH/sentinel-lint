@@ -1477,7 +1477,46 @@ function isNumberWord(word, state) {
 
 const LOOPS = new Set(['for', 'select', 'until', 'while']);
 
+function joinArrayAssignments(tokens) {
+  const joined = [];
+  let changed = false;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    const open = tokens[index + 1];
+    if (token.type !== 'word' || assignmentInfo(token) === null || open?.type !== 'operator' || open.operator !== '(' || token.end !== open.start) {
+      joined.push(token);
+      continue;
+    }
+    const words = [];
+    let close = -1;
+    for (let cursor = index + 2; cursor < tokens.length; cursor += 1) {
+      const inner = tokens[cursor];
+      if (inner.type === 'operator' && inner.operator === ')') {
+        close = cursor;
+        break;
+      }
+      if (inner.type === 'operator' && inner.operator === 'newline') continue;
+      if (inner.type !== 'word') break;
+      words.push(inner);
+    }
+    if (close === -1) {
+      joined.push(token);
+      continue;
+    }
+    joined.push({
+      ...token,
+      end: tokens[close].end,
+      parts: [...token.parts, ...words.flatMap((word) => word.parts)],
+      arrayAssignment: true,
+    });
+    changed = true;
+    index = close;
+  }
+  return changed ? joined : tokens;
+}
+
 function splitSimpleCommands(tokens) {
+  tokens = joinArrayAssignments(tokens);
   const commands = [];
   let current = [];
   let pendingRedirection = null;
