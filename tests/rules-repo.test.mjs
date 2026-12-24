@@ -539,6 +539,16 @@ test('repo/tls-reject-unauthorized-false ignores safe values, comparisons, terna
   assert.equal(byRule(result, 'repo/tls-reject-unauthorized-false').length, 0);
 });
 
+test('repo/tls-reject-unauthorized-false ignores compile-only type tests', async (t) => {
+  const result = await scanTree(t, {
+    'src/client.test-d.ts': 'expectAssignable<Client>(new Client("", { connect: { rejectUnauthorized: false } }));\n',
+    'src/client.ts': 'const agent = { rejectUnauthorized: false };\n',
+  });
+  const findings = byRule(result, 'repo/tls-reject-unauthorized-false');
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].file, 'src/client.ts');
+});
+
 test('repo/tls-reject-unauthorized-false ignores types, prose in templates and longer expressions', async (t) => {
   const result = await scanTree(t, {
     'src/types.ts': [

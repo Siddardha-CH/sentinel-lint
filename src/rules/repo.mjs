@@ -565,6 +565,7 @@ const tlsRejectUnauthorizedFalse = defineRule({
   fix: 'Remove the override so TLS verification stays enabled. For internal or self-signed certificates, configure the trusted CA certificate via NODE_EXTRA_CA_CERTS or the ca TLS option instead.',
   appliesTo: [...JS_GLOBS, ...MARKUP_GLOBS],
   check(ctx) {
+    if (/\.test-d\.tsx?$/.test(ctx.file.name)) return [];
     const component = ctx.file.ext === '.vue' || ctx.file.ext === '.svelte';
     const noComments = component
       ? maskJsSource(maskHtmlComments(ctx.text))

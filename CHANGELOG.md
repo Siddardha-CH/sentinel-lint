@@ -14,6 +14,7 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 - `actions/expression-dataflow` no longer reads the word after a bash here-string operator `<<<` as a file redirection target. The word still counts as input when command output is copied.
 - `actions/expression-dataflow` no longer reads the values in a bash array assignment as commands. Their text still taints the array, so a later command word, eval or unquoted expansion is still reported.
 - `actions/self-hosted-runner-on-pr` now understands a job condition that can only be true for a schedule run, such as a comparison with the nonempty `github.event.schedule` value. Empty and unequal comparisons still do not count as guards.
+- `repo/tls-reject-unauthorized-false` no longer scans compile-only `*.test-d.ts` and `*.test-d.tsx` type tests. Runtime TypeScript and JavaScript are still scanned.
 
 ## [0.6.0] - 2026-12-24
 
