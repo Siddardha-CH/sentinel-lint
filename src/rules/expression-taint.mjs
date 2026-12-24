@@ -1515,8 +1515,157 @@ function joinArrayAssignments(tokens) {
   return changed ? joined : tokens;
 }
 
+/**
+ * Read the pattern lists of `case` statements before simple commands are cut.
+ * In shell grammar the bar joins alternative patterns there; it is not a pipe,
+ * and the parenthesis ends the pattern list instead of a subshell. Pattern
+ * words stay in the token stream so command substitutions in them are still
+ * analyzed, but they are marked because parameter expansion in a pattern does
+ * not split words and never supplies a command name.
+ */
+function operatorAsCasePatternWord(token) {
+  const word = {
+    type: 'word',
+    start: token.start,
+    end: token.end,
+    parts: [makeLiteral(token.operator, token.start, token.end)],
+    hadQuote: false,
+    hadEscape: false,
+    casePattern: true,
+  };
+  word.text = token.operator;
+  return word;
+}
+
+function markCasePatterns(tokens) {
+  tokens = tokens.slice();
+  const stack = [];
+  let atCommandPosition = true;
+  let skipRedirectionTarget = false;
+  const top = () => stack[stack.length - 1];
+  const wordText = (token) => (token.type === 'word' ? unquotedStaticWordText(token) : null);
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    let state = top();
+
+    if (state?.mode === 'header') {
+      if (token.type === 'operator' && token.operator === 'newline') continue;
+      if (token.type === 'word') {
+        if (!state.sawSubject) {
+          state.sawSubject = true;
+          token.caseSubject = true;
+          continue;
+        }
+        if (wordText(token) === 'in') {
+          state.mode = 'pattern-start';
+          continue;
+        }
+      }
+      // Not a case statement the shell would accept. Read the rest normally.
+      stack.pop();
+      atCommandPosition = false;
+      continue;
+    }
+
+    if (state?.mode === 'pattern-start') {
+      if (token.type === 'operator' && token.operator === 'newline') continue;
+      if (token.type === 'word' && wordText(token) === 'esac') {
+        stack.pop();
+        atCommandPosition = false;
+        continue;
+      }
+      if (token.type === 'operator' && token.operator === '(') {
+        tokens[index] = operatorAsCasePatternWord(token);
+        state.mode = 'pattern';
+        state.patternDepth = 0;
+        continue;
+      }
+      if (token.type === 'word') {
+        state.mode = 'pattern';
+        state.patternDepth = 0;
+      } else {
+        stack.pop();
+      }
+    }
+
+    state = top();
+    if (state?.mode === 'pattern') {
+      if (token.type === 'word') {
+        token.casePattern = true;
+        continue;
+      }
+      if (token.type === 'operator' && token.operator === '|') {
+        tokens[index] = operatorAsCasePatternWord(token);
+        continue;
+      }
+      if (token.type === 'operator' && token.operator === '(') {
+        state.patternDepth += 1;
+        tokens[index] = operatorAsCasePatternWord(token);
+        continue;
+      }
+      if (token.type === 'operator' && token.operator === ')') {
+        if (state.patternDepth > 0) {
+          state.patternDepth -= 1;
+          tokens[index] = operatorAsCasePatternWord(token);
+        } else {
+          tokens[index] = { ...token, operator: ';', casePatternEnd: true };
+          state.mode = 'body';
+          atCommandPosition = true;
+        }
+        continue;
+      }
+      // A malformed pattern. Leave the rest of the script as plain commands.
+      stack.pop();
+      atCommandPosition = true;
+      continue;
+    }
+
+    if (token.type === 'word') {
+      const text = wordText(token);
+      if (atCommandPosition && text === 'case') {
+        stack.push({ mode: 'header', sawSubject: false });
+        atCommandPosition = false;
+        continue;
+      }
+      if (atCommandPosition && text === 'esac' && state !== undefined) {
+        stack.pop();
+        atCommandPosition = false;
+        continue;
+      }
+      if (skipRedirectionTarget) {
+        skipRedirectionTarget = false;
+        continue;
+      }
+      if (atCommandPosition && assignmentInfo(token) === null && !RESERVED_COMMAND_PREFIXES.has(text) && text !== 'case') {
+        atCommandPosition = false;
+      }
+      continue;
+    }
+
+    if (token.type !== 'operator') continue;
+    if (REDIRECTION_OPERATORS.has(token.operator)) {
+      skipRedirectionTarget = true;
+      continue;
+    }
+    if ((token.operator === ';;' || token.operator === ';') && state?.mode === 'body') {
+      const joined = token.operator === ';;' || tokens[index + 1]?.operator === '&' && tokens[index + 1].start === token.end;
+      if (joined) {
+        state.mode = 'pattern-start';
+        if (tokens[index + 1]?.operator === '&' && tokens[index + 1].start === token.end) {
+          tokens[index + 1] = { ...tokens[index + 1], operator: ';', caseTerminator: true };
+        }
+      }
+    }
+    if (SEPARATOR_OPERATORS.has(token.operator) || token.operator === '|' || token.operator === '&&' || token.operator === '||') {
+      atCommandPosition = true;
+    }
+  }
+  return tokens;
+}
+
 function splitSimpleCommands(tokens) {
-  tokens = joinArrayAssignments(tokens);
+  tokens = markCasePatterns(joinArrayAssignments(tokens));
   const commands = [];
   let current = [];
   let pendingRedirection = null;
@@ -2268,6 +2417,17 @@ function wrapperContinuations(words, index, baseName) {
 }
 
 function classifyCommand(words) {
+  if (words.some((word) => word.casePattern === true)) {
+    return {
+      prefixEnd: words.length,
+      assignmentOnly: false,
+      candidates: [],
+      identityCertain: true,
+      frameOps: [],
+      compoundOwner: false,
+      candidateCapHit: false,
+    };
+  }
   const frameOps = [];
   let cursor = 0;
   let structuralCommand = false;
@@ -2926,7 +3086,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
           addEvent(events, part, provenance, 'dangerous-consumer', consumer);
         } else if (commandWordIndexes.has(wordIndex)) {
           addEvent(events, part, provenance, 'command-word');
-        } else if (part.quoted === 'unquoted' && provenance.weak !== true) {
+        } else if (part.quoted === 'unquoted' && provenance.weak !== true && word.casePattern !== true && word.caseSubject !== true) {
           addEvent(events, part, provenance, 'unquoted');
         }
       }

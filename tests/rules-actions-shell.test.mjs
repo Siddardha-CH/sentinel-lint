@@ -346,6 +346,20 @@ test('actions/expression-dataflow follows text that a command gets by name', asy
   await reports(t, ['x=$([[ "$T" =~ (.*) ]]; echo "${BASH_REMATCH[1]}")\ntar $x', 'x=$([ -n "$T" ] && printenv T)\ntar $x']);
 });
 
+test('actions/expression-dataflow reads case alternatives as patterns, not commands', async (t) => {
+  await accepts(t, [
+    'series="$T"\ncase "$GITHUB_REF" in\n  refs/heads/master|"refs/heads/$series") ;;\n  *) exit 1 ;;\nesac',
+    'series="$T"\ncase $series in\n  a) echo ok ;;\nesac',
+    'series="$T"\ncase x in\n  a) case $series in\n    b|$series) echo ok ;;\n  esac ;;\nesac',
+    'series="$T"\ncase "$GITHUB_REF" in\n  refs/heads/master|refs/heads/$series) ;;\n  *) exit 1 ;;\nesac',
+    'series="$T"\ncase "$GITHUB_REF" in\n  $series|refs/heads/master) ;;\n  *) exit 1 ;;\nesac',
+  ]);
+  await reports(t, [
+    'series="$T"\ncase "$GITHUB_REF" in\n  refs/heads/master|"refs/heads/$series") eval "$T" ;;\nesac',
+    'series="$T"\ncase x in\n  $(eval "$T")) echo ok ;;\nesac',
+  ]);
+});
+
 test('actions/expression-dataflow accepts a choice between fixed words', async (t) => {
   await accepts(t, [
     'x=$(case "$T" in *bug*|fix) echo bug;; *) echo other;; esac)\ntar $x',
