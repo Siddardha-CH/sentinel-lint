@@ -41,6 +41,47 @@ test('repo/hardcoded-token flags Neon keys and generated database passwords', as
   assert.ok(!JSON.stringify(result.findings).includes(password));
 });
 
+test('repo/hardcoded-token flags OpenAI project keys and Google keys that end in a hyphen', async (t) => {
+  const half = 'aB3dE6-gH9_kLm5'.repeat(4);
+  const body = `${half}T3Blbk${'FJ'}${half}`;
+  const google = `AIza${'aB3dE6gH9kLm'.repeat(3).slice(0, 34)}`;
+  const result = await scanTree(t, {
+    'src/keys.js': [
+      ...['proj', 'svcacct', 'admin'].map((kind) => `const k = "sk-${kind}-${body}-";`),
+      `const k = "sk-proj-${'aB3dE6gH9k'.repeat(4)}";`,
+      `const k = "${google}-";`,
+      `const k = "${google}Z";`,
+    ].join('\n'),
+  });
+  assert.deepEqual(
+    byRule(result, 'repo/hardcoded-token').map(({ line, message }) => [line, /Hardcoded (.*) detected/.exec(message)[1]]),
+    [
+      [1, 'OpenAI API key'],
+      [2, 'OpenAI API key'],
+      [3, 'OpenAI API key'],
+      [4, 'OpenAI API key'],
+      [5, 'Google API key'],
+      [6, 'Google API key'],
+    ],
+  );
+});
+
+test('repo/hardcoded-token leaves names and longer texts that only look like these keys clean', async (t) => {
+  const result = await scanTree(t, {
+    'src/names.css': [
+      '.sk-proj-card-header-with-a-very-long-class-name-for-the-page {}',
+      '.sk-admin-panel-2-column-layout-with-a-very-long-class-name {}',
+      '.sk-proj-myComponent2-class-name-with-a-very-long-description {}',
+      'src/sk-proj-userProfile2-settings-page-with-a-very-long-name.js',
+      'sk-proj-rotationSchedule2025-is-required-for-production-deployments',
+      'sk-svcacct-ConfigurationFileNameWithoutAnyDigitAtAll',
+      'sk-proj-aB3dE6gH9k',
+      `AIza${'aB3dE6gH9kLm'.repeat(4)}`,
+    ].join('\n'),
+  });
+  assert.deepEqual(byRule(result, 'repo/hardcoded-token'), []);
+});
+
 test('repo/hardcoded-token leaves names that only start like a Neon key clean', async (t) => {
   const result = await scanTree(t, {
     'addon.c': [
@@ -80,6 +121,11 @@ test('repo/dangerous-eval ignores comments', async (t) => {
 test('repo/dangerous-eval ignores string contents', async (t) => {
   const result = await scanTree(t, { 'src/app.js': 'const label = "eval(input)";\n' });
   assert.equal(byRule(result, 'repo/dangerous-eval').length, 0);
+});
+
+test('repo/dangerous-eval reads on after an apostrophe in JSX text', async (t) => {
+  const result = await scanTree(t, { 'src/a.jsx': '<p>it\'s {eval(x)}</p>\n', 'src/b.js': "const a = 'eval(x)';\nconst b = 'a\\\neval(x)';\n", 'src/c.js': `${"\\'".repeat(200000)}\n` });
+  assert.deepEqual(byRule(result, 'repo/dangerous-eval').map(({ file, line }) => [file, line]), [['src/a.jsx', 1]]);
 });
 
 test('repo/dangerous-eval flags new Function', async (t) => {
@@ -840,5 +886,112 @@ test('repo/python-flask-debug-true caps findings and stays fast on broken files'
     'chain.py': `${head}Flask()${' '.repeat(200000)}${'.run('.repeat(40000)}`,
   });
   assert.equal(byRule(result, FLASK_RULE).length, 50);
+  assert.ok(performance.now() - start < 5000);
+});
+
+const HASHLIB_RULE = 'repo/python-hashlib-weak-hash';
+
+test('repo/python-hashlib-weak-hash flags weak hashes through the module and imported names', async (t) => {
+  const result = await scanTree(t, {
+    'alias.py': 'import os, hashlib as hl\ndigest = hl.sha1(data)\n',
+    'direct.py': [
+      'from hashlib import md5, sha1 as weak, new as make_hash',
+      'a = md5(data)',
+      'b = weak(data)',
+      'c = make_hash("md5", data)',
+    ].join('\n') + '\n',
+    'module.py': [
+      'import hashlib',
+      'a = hashlib.md5(data)',
+      'b = hashlib.sha1(data)',
+      'c = hashlib.new("md5", data)',
+      "d = hashlib.new('sha1')",
+      'e = hashlib.md5(data, usedforsecurity=True)',
+      'f = hashlib . md5(data)',
+      'g = hashlib.md5(b"usedforsecurity=False")',
+      'h = hashlib.md5(build(usedforsecurity=False))',
+      'i = hashlib.new(name="sha1", data=data)',
+      'j = hashlib.new(data=data, name="MD5")',
+      'k = hashlib.new("SHA-1", data)',
+      'l = hashlib.new(  # legacy, "sha256"',
+      '    "md5",',
+      '    data)',
+    ].join('\n') + '\n',
+    'star.py': 'from hashlib import *\na = md5(data)\nb = new("sha1")\n',
+  });
+  const findings = byRule(result, HASHLIB_RULE);
+  assert.deepEqual(
+    findings.map((f) => [f.file, f.line, f.column]),
+    [
+      ['alias.py', 2, 10],
+      ['direct.py', 2, 5],
+      ['direct.py', 3, 5],
+      ['direct.py', 4, 5],
+      ['module.py', 2, 5],
+      ['module.py', 3, 5],
+      ['module.py', 4, 5],
+      ['module.py', 5, 5],
+      ['module.py', 6, 5],
+      ['module.py', 7, 5],
+      ['module.py', 8, 5],
+      ['module.py', 9, 5],
+      ['module.py', 10, 5],
+      ['module.py', 11, 5],
+      ['module.py', 12, 5],
+      ['module.py', 13, 5],
+      ['star.py', 2, 5],
+      ['star.py', 3, 5],
+    ]
+  );
+  assert.equal(findings[0].severity, 'warning');
+  assert.equal(findings[0].cwe, 'CWE-328');
+  assert.match(findings[0].message, /hashlib\.sha1/);
+  assert.match(findings[6].message, /hashlib\.new\("md5"\)/);
+});
+
+test('repo/python-hashlib-weak-hash ignores strong hashes, checksums, comments and strings', async (t) => {
+  const result = await scanTree(t, {
+    'safe.py': [
+      'import hashlib',
+      'from hashlib import sha256',
+      'a = hashlib.sha256(data)',
+      'b = hashlib.blake2b(data)',
+      'c = hashlib.md5(data, usedforsecurity=False)',
+      'd = hashlib.sha1(data, usedforsecurity = False)',
+      'e = hashlib.new("sha256", data)',
+      'f = hashlib.new("md5", data, usedforsecurity=False)',
+      'g = hashlib.new(algorithm, data)',
+      'h = sha256(data)',
+      'i = hashlib.new("sha512", b"md5")',
+      'j = hashlib.md5(',
+      '    data,',
+      '    usedforsecurity=False,',
+      ')',
+    ].join('\n') + '\n',
+    'text.py': [
+      '# hashlib.md5(data) is weak',
+      'DOC = """hashlib.sha1(data)"""',
+      "MSG = 'from hashlib import md5'",
+      'md5(data)',
+    ].join('\n') + '\n',
+    'other.py': 'from helpers import md5, new\nmd5(data)\nnew("md5")\n',
+    'method.py': 'import hashlib\nself.hashlib.md5(data)\ntool.md5(data)\nname = hashlib.md5\n',
+    'defined.py': 'from hashlib import md5\n\nclass Hashes:\n    def md5(self):\n        pass\n',
+  });
+  assert.equal(byRule(result, HASHLIB_RULE).length, 0);
+});
+
+test('repo/python-hashlib-weak-hash caps findings and stays fast on broken files', async (t) => {
+  const many = await scanTree(t, {
+    'many.py': `import hashlib\n${'hashlib.md5(data)\n'.repeat(60)}`,
+  });
+  assert.equal(byRule(many, HASHLIB_RULE).length, 50);
+
+  const start = performance.now();
+  const broken = await scanTree(t, {
+    'open.py': 'hashlib.md5('.repeat(60000),
+    'imports.py': 'from hashlib import ('.repeat(20000),
+  });
+  assert.ok(byRule(broken, HASHLIB_RULE).length <= 50);
   assert.ok(performance.now() - start < 5000);
 });

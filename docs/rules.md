@@ -49,6 +49,8 @@ An env value that can only be fixed text, true or false, such as
 Not covered: `defaults.run.shell`, and untrusted text that arrives through a step output or a matrix
 value. The `script:` input of `actions/github-script` has its own rule, below.
 
+[`--fix`](configuration.md#fixing-findings) can repair many findings of this rule.
+
 ## actions/github-script-injection
 
 - Severity: critical
@@ -94,7 +96,7 @@ in a step `env:` mapping and then used in the same step's POSIX-like `run:`
 script. Safe double-quoted `"$NAME"` data uses are accepted. Unquoted expansion,
 command-position use, `eval`, `source`, `trap` and shell `-c` consumers are
 reported, including simple copies such as `COPY="$TAINTED"`, `COPY+=`,
-`printf -v`, `${COPY:=...}` and `set --`. The script in `trap '...'` is read
+`printf -v`, `${COPY:=...}`, `set --` and `for COPY in "$TAINTED"`. The script in `trap '...'` is read
 with the values that stand in front of it. So is a command that prints the text
 for a shell to run, as in `echo "$NAME" | bash`, `eval "$(echo "$NAME")"` and
 `bash <(echo "$NAME")`. Text quoted with `printf %q` or `@sh` of `jq` is
@@ -1185,7 +1187,7 @@ messages or evidence.
 
 Finds vendor credential shapes for AWS access key ids, GitHub tokens (classic
 and fine grained), Slack tokens, Stripe live keys, Google API keys, npm tokens,
-Anthropic and OpenAI style keys, Hugging Face tokens, Neon API keys, Neon
+Anthropic and OpenAI keys, Hugging Face tokens, Neon API keys, Neon
 database passwords (also inside a connection string) and PEM private key
 headers. A match with a word such as `example`, `placeholder` or `your_` within
 120 characters on the same line is skipped.
@@ -1405,6 +1407,43 @@ Not covered: an app that only comes from another file or from a subclass of
 position, or taken from a variable or `**kwargs`. A name such as `app` in
 `app = create_app()` is followed only if the file also assigns it from
 `Flask(...)`.
+
+## repo/python-hashlib-weak-hash
+
+- Severity: warning
+- CWE: CWE-328
+- Files: `**/*.py`
+
+Flags Python calls to `hashlib.md5`, `hashlib.sha1` and
+`hashlib.new("md5", ...)` or `hashlib.new("sha1", ...)`, including under an
+imported name such as `from hashlib import md5` or `import hashlib as hl`. A
+`md5(...)` that was not imported from `hashlib` is not reported, and neither
+are comments and string literals. A call that passes
+`usedforsecurity=False` is not reported, because that argument states the
+hash has no security purpose.
+
+MD5 and SHA-1 are cryptographically broken. Practical collision attacks exist
+for both, so neither is safe for signatures, integrity checks or password
+hashing.
+
+```python
+# finding
+digest = hashlib.md5(data).hexdigest()
+digest = hashlib.new("sha1", data).hexdigest()
+
+# safe
+digest = hashlib.sha256(data).hexdigest()
+digest = hashlib.blake2b(data).hexdigest()
+checksum = hashlib.md5(data, usedforsecurity=False).hexdigest()
+```
+
+Use `hashlib.sha256` or a stronger algorithm, and a password hash such as
+`hashlib.scrypt` for passwords. If MD5 or SHA-1 is only a checksum with no
+security purpose, pass `usedforsecurity=False` to say so.
+
+Not covered: an algorithm name taken from a variable, as in
+`hashlib.new(algorithm, data)`, and `usedforsecurity` passed through
+`**kwargs`.
 
 ## supply-chain/lifecycle-script
 

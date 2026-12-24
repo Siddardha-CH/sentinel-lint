@@ -4,6 +4,10 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 
 ## [Unreleased]
 
+### Added
+
+- Added `--fix`, which repairs `actions/script-injection` findings by moving the expression into `env:` and using a quoted variable, and `--fix-dry-run`, which prints the change as a diff and writes nothing. Cases that are not clear are skipped and listed with a reason. Contributed by [@thecodeworm](https://github.com/thecodeworm) in [#100](https://github.com/draarivpatel-ui/sentinel-lint/pull/100).
+
 ### Fixed
 
 - `actions/expression-dataflow` no longer reads the word after a bash here-string operator `<<<` as a file redirection target. The word still counts as input when command output is copied.
@@ -15,6 +19,32 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 - `actions/expression-dataflow` judges the words of an exactly known bash array command as the simple command they make. Only the first word names the command, while shell, eval and trap operands still count.
 - `actions/expression-dataflow` no longer reads workflow inputs declared as `boolean` or `number` as free shell text when the workflow runs only for `workflow_dispatch` or `workflow_call`.
 - `actions/expression-dataflow` now reads array subscripts as arithmetic and follows `builtin eval`. It keeps a conservative report when unset elements, slices, explicit keys or associative arrays make array order uncertain, and reads a parenthesized assignment with trailing text as a scalar.
+
+## [0.8.1] - 2026-12-24
+
+### Security
+
+- `repo/hardcoded-token` reports OpenAI keys that start with `sk-proj-`, `sk-svcacct-` or `sk-admin-`, and Google API keys that end in a hyphen. Found by [@thecodeworm](https://github.com/thecodeworm).
+
+## [0.8.0] - 2026-12-24
+
+### Added
+
+- Added `repo/python-flask-debug-true`, which reports Flask apps started with `debug=True`. Contributed by [@thecodeworm](https://github.com/thecodeworm) in [#105](https://github.com/draarivpatel-ui/sentinel-lint/pull/105).
+- Added `container/mutable-base-image`, which reports Dockerfile base images without a tag or on `latest`. Contributed by [@s0um1kx](https://github.com/s0um1kx) in [#108](https://github.com/draarivpatel-ui/sentinel-lint/pull/108).
+- Added `repo/python-hashlib-weak-hash`, which reports Python `hashlib` calls with MD5 or SHA-1. Contributed by [@sultanofficial717](https://github.com/sultanofficial717) in [#117](https://github.com/draarivpatel-ui/sentinel-lint/pull/117).
+
+### Changed
+
+- An ignore comment with text that holds no rule id, such as `sentinel-ignore-line dangerous-eval`, no longer suppresses every rule. It suppresses nothing, and the scan says where it is. Put a reason behind `--`.
+
+### Security
+
+These cases made a scan pass although a rule should have reported something. Found by [@thecodeworm](https://github.com/thecodeworm).
+
+- `actions/expression-dataflow` follows an untrusted value into the name of a `for` or `select` loop.
+- An exclude pattern such as `__*__` or `**/__*` no longer leaves out every folder.
+- `repo/dangerous-eval` reads on after an apostrophe in JSX text.
 
 ## [0.7.0] - 2026-12-24
 
@@ -187,7 +217,9 @@ A security release. Update if you use sentinel-lint to block pull requests.
 - Repositories using external fetch or browser MCP servers beside privileged filesystem, shell or git servers may see new findings. Prefer read-only or sandboxed server configuration.
 - Safer double-quoted env references remain accepted, but unsafe unquoted, command-position, eval, source and shell `-c` uses can now fail scans at error severity.
 
-[Unreleased]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/draarivpatel-ui/sentinel-lint/compare/v0.5.0...v0.5.1
