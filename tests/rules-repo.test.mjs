@@ -1039,3 +1039,48 @@ test('repo/python-hashlib-weak-hash caps findings and stays fast on broken files
   assert.ok(byRule(broken, HASHLIB_RULE).length <= 50);
   assert.ok(performance.now() - start < 5000);
 });
+
+const MARSHAL_RULE = 'repo/python-marshal-loads';
+
+test('repo/python-marshal-loads flags imported module and direct calls', async (t) => {
+  const result = await scanTree(t, {
+    'module.py': 'import marshal\nmarshal.loads(raw)\nif True:\n  marshal.load(stream)\n',
+    'alias.py': 'import json, marshal as m\nm.loads(raw)\n',
+    'direct.py': 'from marshal import (\n  load, loads as decode,\n)\nload(stream)\ndecode(raw)\n',
+    'star.py': 'from marshal import *\nloads(raw)\n',
+    'gate.py': 'from marshal import dumps\nmarshal.loads(raw)\n',
+  });
+  const findings = byRule(result, MARSHAL_RULE);
+  assert.equal(findings.length, 7);
+  const moduleFindings = findings.filter((finding) => finding.file === 'module.py');
+  assert.deepEqual(moduleFindings.map(({ line, column }) => [line, column]), [[2, 1], [4, 3]]);
+  assert.match(findings[0].message, /untrusted/);
+});
+
+test('repo/python-marshal-loads ignores clean inputs and near misses', async (t) => {
+  const result = await scanTree(t, {
+    'clean.py': [
+      'import marshal', 'import json', 'json.loads(data)', 'marshal.dumps(obj)',
+      'obj.load(stream)', 'obj.loads(raw)', 'wrapper.marshal.loads(raw)',
+      '# marshal.loads(raw)', 'example = "marshal.loads(raw)"',
+      'doc = """marshal.load(stream)"""', 'def loads(raw): pass', 'loads(raw)',
+    ].join('\n'),
+    'unimported.py': 'marshal.loads(raw)\n',
+    'text.py': '# import marshal\nexample = "import marshal"\nmarshal.loads(raw)\n',
+    'other.py': 'from json import loads\nloads(raw)\n',
+    'relative.py': 'from .marshal import loads\nloads(raw)\n',
+    'alias.py': 'import marshal as m\nmarshal.loads(raw)\n',
+    'other.txt': 'import marshal\nmarshal.loads(raw)\n',
+  });
+  assert.equal(byRule(result, MARSHAL_RULE).length, 0);
+});
+
+test('repo/python-marshal-loads caps findings and handles unfinished calls', async (t) => {
+  const result = await scanTree(t, {
+    'many.py': 'import marshal\n' + 'marshal.loads(raw)\n'.repeat(1100),
+    'broken.py': 'import marshal\nmarshal.load(\n',
+  });
+  const findings = byRule(result, MARSHAL_RULE);
+  assert.equal(findings.filter((finding) => finding.file === 'many.py').length, 50);
+  assert.equal(findings.filter((finding) => finding.file === 'broken.py').length, 1);
+});
