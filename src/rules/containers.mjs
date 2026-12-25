@@ -822,31 +822,35 @@ function composeServices(yaml) {
  * The services of one `services:` mapping, with those it merges in through `<<`, also from a
  * list and from a merged mapping's own `<<`. As in Compose, a service written directly below
  * `services:` replaces a merged one of the same name, and the first mapping in a list wins.
- * Each mapping is read once, so a mapping merged twice or into itself is not read again.
+ * Each mapping and list is read once, so one merged twice or into itself is not read again.
  */
 function servicesIn(node) {
   const services = [];
   const names = new Set();
   const read = new Set();
-  const stack = [node];
+  const root = resolveNode(node);
+  const stack = root?.kind === 'map' ? [root] : [];
   while (stack.length > 0) {
-    const map = resolveNode(stack.pop());
-    if (map === null || map.kind !== 'map' || read.has(map)) continue;
-    read.add(map);
+    const target = resolveNode(stack.pop());
+    if (target === null || read.has(target)) continue;
+    read.add(target);
+    // What it merges, in order. A list waits as a whole, so that one shared by many mappings is read once.
     const merged = [];
-    for (const entry of map.entries) {
-      const name = scalarNode(entry.key)?.value;
-      if (name === '<<') {
-        const value = resolveNode(entry.value);
-        // One by one, because a spread into push fails on a very long list.
-        for (const target of value?.kind === 'seq' ? value.items : [entry.value]) merged.push(target);
-        continue;
+    if (target.kind === 'seq') {
+      for (const item of target.items) merged.push(item);
+    } else if (target.kind === 'map') {
+      for (const entry of target.entries) {
+        const name = scalarNode(entry.key)?.value;
+        if (name === '<<') {
+          merged.push(entry.value);
+          continue;
+        }
+        if (name !== undefined && names.has(name)) continue;
+        if (name !== undefined) names.add(name);
+        services.push(entry.value);
       }
-      if (name !== undefined && names.has(name)) continue;
-      if (name !== undefined) names.add(name);
-      services.push(entry.value);
     }
-    // Own entries first, then each merged mapping in order, each with its own merges.
+    // The first one has to be on top, together with its own merges.
     for (let index = merged.length - 1; index >= 0; index -= 1) stack.push(merged[index]);
   }
   return services;
