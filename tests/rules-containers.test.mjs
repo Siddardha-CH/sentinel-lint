@@ -1193,3 +1193,138 @@ test('container/compose-apparmor-unconfined reads the default of a Compose varia
   );
   assert.deepEqual(byRule(result, 'container/compose-apparmor-unconfined').map((entry) => entry.line), [5]);
 });
+
+test('container/compose-user-root flags explicit root and uid 0 forms', async (t) => {
+  for (const raw of ['root', 'ROOT', '0', '"0"', "'0:0'", '"0:1000"', 'root:root', 'root:1000']) {
+    const result = await composeScan(t, composeService([`    user: ${raw}`]), 'docker-compose.yaml');
+    const found = byRule(result, 'container/compose-user-root');
+    assert.equal(found.length, 1, raw);
+    assert.equal(found[0].line, 4, raw);
+    assert.equal(found[0].severity, 'error', raw);
+    assert.equal(found[0].cwe, 'CWE-250', raw);
+    assert.equal(found[0].docsUrl, 'docs/rules.md#containercompose-user-root', raw);
+    assert.match(found[0].message, /running the container process as root/, raw);
+  }
+});
+
+test('container/compose-user-root flags Compose variable defaults resolving to root', async (t) => {
+  for (const raw of ['${APP_USER:-root}', '"${APP_USER:-0:1000}"']) {
+    const result = await composeScan(t, composeService([`    user: ${raw}`]), 'compose.yml');
+    const found = byRule(result, 'container/compose-user-root');
+    assert.equal(found.length, 1, raw);
+    assert.equal(found[0].line, 4, raw);
+  }
+  for (const raw of ['${APP_USER:-1000}', '${APP_USER}']) {
+    const result = await composeScan(t, composeService([`    user: ${raw}`]), 'compose.yml');
+    assert.equal(byRule(result, 'container/compose-user-root').length, 0, raw);
+  }
+});
+
+test('container/compose-user-root ignores non-root users, root group only, comments and non-service blocks', async (t) => {
+  const result = await composeScan(
+    t,
+    [
+      'x-note:',
+      '  user: root',
+      'services:',
+      '  app:',
+      '    image: example/app:1.0.0',
+      '    # user: root',
+      '    user: "1000:1000"',
+      '    environment:',
+      '      user: root',
+      '  grp:',
+      '    image: example/app:1.0.0',
+      '    user: "1000:0"',
+      '  grpname:',
+      '    image: example/app:1.0.0',
+      '    user: "1000:root"',
+      '  named:',
+      '    image: example/app:1.0.0',
+      '    user: appuser',
+      '  rootless:',
+      '    image: example/app:1.0.0',
+      '    user: rootless',
+      '  uid01:',
+      '    image: example/app:1.0.0',
+      '    user: "01"',
+    ].join('\n'),
+  );
+  assert.equal(byRule(result, 'container/compose-user-root').length, 0);
+
+  const nonCompose = await scanTree(t, {
+    'config.yml': 'services:\n  app:\n    user: root\n',
+  });
+  assert.equal(byRule(nonCompose, 'container/compose-user-root').length, 0);
+});
+
+test('container/compose-user-root follows merge keys and aliases and deduplicates shared anchors', async (t) => {
+  const merged = await composeScan(
+    t,
+    [
+      'x-base: &base',
+      '  user: root',
+      'services:',
+      '  web:',
+      '    image: example/web:1.0.0',
+      '    <<: *base',
+      '  worker:',
+      '    image: example/worker:1.0.0',
+      '    <<: *base',
+    ].join('\n'),
+  );
+  const mergedFindings = byRule(merged, 'container/compose-user-root');
+  assert.equal(mergedFindings.length, 1);
+  assert.equal(mergedFindings[0].line, 2);
+
+  const aliased = await composeScan(
+    t,
+    ['x-service: &svc', '  image: example/app:1.0.0', '  user: "0:1000"', 'services:', '  app: *svc'].join('\n'),
+  );
+  const aliasFindings = byRule(aliased, 'container/compose-user-root');
+  assert.equal(aliasFindings.length, 1);
+  assert.equal(aliasFindings[0].line, 3);
+});
+
+test('container/compose-user-root honors a service or earlier merge overriding user root', async (t) => {
+  const overridden = await composeScan(
+    t,
+    [
+      'x-base: &base',
+      '  user: root',
+      'services:',
+      '  app:',
+      '    image: example/app:1.0.0',
+      '    <<: *base',
+      '    user: "1000:1000"',
+    ].join('\n'),
+  );
+  assert.equal(byRule(overridden, 'container/compose-user-root').length, 0);
+
+  const merged = (order) =>
+    composeScan(
+      t,
+      ['x-safe: &safe', '  user: appuser', 'x-root: &root', '  user: 0', 'services:', '  app:', `    <<: [${order}]`].join('\n'),
+    );
+  assert.equal(byRule(await merged('*safe, *root'), 'container/compose-user-root').length, 0);
+  assert.equal(byRule(await merged('*root, *safe'), 'container/compose-user-root').length, 1);
+});
+
+test('container/compose-user-root flags YAML numeric zero spellings and ignores quoted lookalikes', async (t) => {
+  for (const raw of ['0x0', '0o0', '0b0', '+0', '-0', '0.0', '0_0', '!!int "0x0"']) {
+    const result = await composeScan(t, composeService([`    user: ${raw}`]));
+    assert.equal(byRule(result, 'container/compose-user-root').length, 1, raw);
+  }
+  for (const raw of ['"0x0"', "'0o0'", '0x1', '0o1']) {
+    const result = await composeScan(t, composeService([`    user: ${raw}`]));
+    assert.equal(byRule(result, 'container/compose-user-root').length, 0, raw);
+  }
+});
+
+test('container/compose-user-root caps findings at 100 and reports finding-limit', async (t) => {
+  const services = Array.from({ length: 105 }, (_, i) => `  s${i}:\n    image: example/app:1.0.0\n    user: root`);
+  const result = await composeScan(t, ['services:', ...services].join('\n'));
+  const found = byRule(result, 'container/compose-user-root');
+  assert.equal(found.length, 100);
+  assert.ok(result.diagnostics.some((entry) => entry.code === 'finding-limit'));
+});
