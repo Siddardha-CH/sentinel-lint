@@ -139,6 +139,7 @@ To see findings in the Security tab of your repository, follow the
 | [`k8s/proc-mount-unmasked`](docs/rules.md#k8sproc-mount-unmasked) | error | Kubernetes container sets `procMount: Unmasked` |
 | [`k8s/seccomp-profile-unconfined`](docs/rules.md#k8sseccomp-profile-unconfined) | error | Kubernetes security context disables seccomp filtering |
 | [`k8s/apparmor-profile-unconfined`](docs/rules.md#k8sapparmor-profile-unconfined) | error | Kubernetes security context or annotation disables AppArmor confinement |
+| [`k8s/unsafe-sysctls`](docs/rules.md#k8sunsafe-sysctls) | error | Kubernetes pod configures a sysctl outside the documented safe set |
 | [`k8s/writable-root-filesystem`](docs/rules.md#k8swritable-root-filesystem) | warning | Kubernetes container sets `readOnlyRootFilesystem: false` |
 | [`k8s/automount-service-account-token`](docs/rules.md#k8sautomount-service-account-token) | warning | Kubernetes pod spec sets `automountServiceAccountToken: true` |
 | [`circleci/mutable-orb`](docs/rules.md#circlecimutable-orb) | warning | CircleCI orb on `volatile`, a major-only version or no version |
