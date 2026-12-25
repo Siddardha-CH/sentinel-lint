@@ -814,9 +814,41 @@ const MAX_CAP_ADD_FINDINGS = 100;
 function composeServices(yaml) {
   const services = yaml.documents
     .flatMap((root) => mapEntries(root, 'services'))
-    .flatMap((entry) => resolveNode(entry.value)?.entries ?? [])
-    .map((entry) => entry.value);
+    .flatMap((entry) => servicesIn(entry.value));
   return [...services, ...yaml.strays];
+}
+
+/**
+ * The services of one `services:` mapping, with those it merges in through `<<`, also from a
+ * list and from a merged mapping's own `<<`. As in Compose, a service written directly below
+ * `services:` replaces a merged one of the same name, and the first mapping in a list wins.
+ * Each mapping is read once, so a mapping merged twice or into itself is not read again.
+ */
+function servicesIn(node) {
+  const services = [];
+  const names = new Set();
+  const read = new Set();
+  const stack = [node];
+  while (stack.length > 0) {
+    const map = resolveNode(stack.pop());
+    if (map === null || map.kind !== 'map' || read.has(map)) continue;
+    read.add(map);
+    const merged = [];
+    for (const entry of map.entries) {
+      const name = scalarNode(entry.key)?.value;
+      if (name === '<<') {
+        const value = resolveNode(entry.value);
+        merged.push(...(value?.kind === 'seq' ? value.items : [entry.value]));
+        continue;
+      }
+      if (name !== undefined && names.has(name)) continue;
+      if (name !== undefined) names.add(name);
+      services.push(entry.value);
+    }
+    // Own entries first, then each merged mapping in order, each with its own merges.
+    for (let index = merged.length - 1; index >= 0; index -= 1) stack.push(merged[index]);
+  }
+  return services;
 }
 
 /**
