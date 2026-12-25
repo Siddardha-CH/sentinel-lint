@@ -1205,7 +1205,7 @@ const pythonShelveOpen = defineRule({
   id: 'repo/python-shelve-open',
   title: 'Python shelve deserialization',
   category: 'repo',
-  severity: 'error',
+  severity: 'warning',
   cwe: 'CWE-502',
   docsUrl: DOCS + 'repopython-shelve-open',
   rationale:

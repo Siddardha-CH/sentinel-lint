@@ -1099,7 +1099,7 @@ test('repo/python-shelve-open flags imported module and direct calls', async (t)
   assert.equal(findings.length, 6);
   const moduleFindings = findings.filter((finding) => finding.file === 'module.py');
   assert.deepEqual(moduleFindings.map(({ line, column }) => [line, column]), [[2, 6], [3, 6]]);
-  assert.equal(findings[0].severity, 'error');
+  assert.equal(findings[0].severity, 'warning');
   assert.match(findings[0].message, /pickle/);
 });
 

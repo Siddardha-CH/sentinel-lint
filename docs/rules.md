@@ -1571,7 +1571,7 @@ resolved, and the rule does not determine whether the input is trusted.
 
 ## repo/python-shelve-open
 
-Severity: `error` | CWE: CWE-502 | Applies to: `**/*.py`
+Severity: `warning` | CWE: CWE-502 | Applies to: `**/*.py`
 
 Flags `shelve.open(...)` in Python files with a `shelve` import. `shelve` stores
 its values with `pickle`, so reading a value from a database file that someone
