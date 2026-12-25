@@ -918,11 +918,14 @@ export const unsafeSysctlsRule = defineRule({
         lists.add(list);
         for (const item of new Set(list.items.map(resolveNode))) {
           for (const setting of settings.find(item, 'name')) {
-            const name = scalarNode(setting.value)?.value;
+            const node = scalarNode(setting.value);
+            // A name that a Helm template fills in is not known here.
+            if (node === null || ctx.text.slice(node.start, node.end).includes('{{')) continue;
+            const name = node.value;
             // All safe names have separator dots only. Kubernetes swaps dots
             // and slashes when the first separator is a slash; mixed spellings
             // therefore cannot name any member of this safe set.
-            const normalized = name?.includes('.') ? name : name?.replaceAll('/', '.');
+            const normalized = name.includes('.') ? name : name.replaceAll('/', '.');
             if (name && !SAFE_SYSCTLS.has(normalized)) {
               add(setting, `This pod configures unsafe sysctl ${name}. Remove it or use a name in the documented Kubernetes safe set.`);
             }

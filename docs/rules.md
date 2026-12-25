@@ -980,7 +980,8 @@ versions, validate values, determine node configuration, or assess host-network
 restrictions on otherwise safe names. Container security contexts, disconnected
 mappings, comments and strings that merely describe YAML are ignored. Aliases,
 merge keys, flow mappings and scalar names use the shared YAML reader. Missing
-or non-scalar names are not reported; findings are capped at 100 per file.
+or non-scalar names and names that a Helm template fills in are not reported;
+findings are capped at 100 per file.
 
 ## k8s/writable-root-filesystem
 
