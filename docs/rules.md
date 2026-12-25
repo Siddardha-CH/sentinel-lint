@@ -111,15 +111,15 @@ for a shell to run, as in `echo "$NAME" | bash`, `eval "$(echo "$NAME")"` and
 `bash <(echo "$NAME")`. Text quoted with `printf %q` or `@sh` of `jq` is
 accepted there.
 
-The input of a command counts as well. A here-string such as `<<< "$NAME"` is
-followed into `read`, `mapfile`, files, numbered descriptors, groups, loops,
-functions and the script of `bash -c`. It is accepted for programs that only read
-it as data, such as `jq`, `grep` or `python3 script.py`. It is reported for one
-that runs it, such as `python3` with no script or `ssh`, and for a program that
-sentinel-lint does not know.
-
-A pipe is followed the same way: `echo "$NAME" | python3` and a `while read` loop
-with `eval` behind a pipe are reported. An unknown program behind a pipe is not.
+The input of a command counts as well. A here-string such as `<<< "$NAME"` and
+text in a pipe are followed into shells, interpreters such as `python3`, `read`,
+loops, functions, files and the script of `bash -c`. A here-string is accepted
+only where it is certain to be data: for `read` and `mapfile`, whose variables are
+followed, and for programs such as `jq`, `grep` or `git commit -F -` when their
+output goes to the log, to `$GITHUB_OUTPUT`, to the job summary, into a variable
+or into a comparison in `[[ ]]`. Every other here-string is reported. Behind a
+plain pipe, as in `echo "$NAME" | tool`, a program that sentinel-lint does not
+know is not reported.
 
 In `(( ))`, `$(( ))` and `let`, bash also reads a bare `NAME` and runs a command
 in a subscript of its value. That is reported, unless a program made the value.

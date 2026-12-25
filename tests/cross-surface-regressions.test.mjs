@@ -136,8 +136,6 @@ test('regression: shells that read scripts from here-strings are reported', () =
   }
 
   for (const script of [
-    'bash -c \'echo fixed\' <<< "$TAINTED"',
-    'bash script.sh <<< "$TAINTED"',
     'cat <<< "$TAINTED"',
     'jq -r .x <<< "$TAINTED"',
   ]) {
@@ -3254,20 +3252,54 @@ test('regression: input of a program that can run it is reported', () => {
   ]) assert.equal(events(script).length, 1, script);
 });
 
-test('input that a program only reads as data stays quiet', () => {
+test('a here-string that is certain to be data stays quiet', () => {
   for (const script of [
     'jq -r .title <<< "$TAINTED"',
-    'grep -q fix <<< "$TAINTED"',
-    'python3 check.py <<< "$TAINTED"',
-    'python3 -c "import sys; print(len(sys.stdin.read()))" <<< "$TAINTED"',
+    'if grep -q fix <<< "$TAINTED"; then echo yes; fi',
+    'grep x <<< "$TAINTED" | wc -l',
+    'jq . <<< "$TAINTED" >> "$GITHUB_STEP_SUMMARY"',
     'gh pr comment 1 --body-file - <<< "$TAINTED"',
-    'exec 3<<< "$TAINTED"\nread -u 3 V\necho "$V"',
-    'exec {fd}<<< "$TAINTED"\nread V\neval "$V"',
-    '{ read V; echo "$V"; } <<< "$TAINTED"',
-    'say() { read V; echo "$V"; }\nsay <<< "$TAINTED"',
+    'read -r V <<< "$TAINTED"\necho "$V"',
+    'while read -r L; do echo "$L"; done <<< "$TAINTED"',
     'while read -r L; do echo "echo ok" | bash; done <<< "$TAINTED"',
-    'exec 3<<< "$TAINTED"\nexec 3<&-\nbash script.sh',
+    'X="$(jq -r .a <<< "$TAINTED")"\necho "$X"',
+    '[[ $(jq -r .a <<< "$TAINTED") == main ]]',
+    'if true; then jq . <<< "$TAINTED"; fi',
+    'for i in 1 2; do grep "$i" <<< "$TAINTED"; done',
+    'echo "id=$(jq -r .a <<< "$TAINTED")" >> "$GITHUB_OUTPUT"',
   ]) assert.deepEqual(events(script), [], script);
+});
+
+test('a here-string that is not certain to be data is reported', () => {
+  for (const script of [
+    'python3 check.py <<< "$TAINTED"',
+    'jq . <<< "$TAINTED" > out.json',
+    'cat <<< "$TAINTED" | some-unknown-tool',
+    'say() { read -r V; echo "$V"; }\nsay <<< "$TAINTED"',
+    '{ read -r V; echo "$V"; } <<< "$TAINTED"',
+    'exec 3<<< "$TAINTED"',
+    "bash -c 'cat' <<< \"$TAINTED\"",
+    '[[ $(jq -r .a <<< "$TAINTED") -gt 3 ]]',
+    'some-tool "$(cat <<< "$TAINTED")"',
+    'bash script.sh <<< "$TAINTED"',
+    '( cat <<< "$TAINTED" ) | some-tool',
+    '{ cat <<< "$TAINTED"; } | some-tool',
+    'if true; then cat <<< "$TAINTED"; fi > run.sh\nbash run.sh',
+    'for i in 1 2; do X="$(cat <<< "$TAINTED")"; echo "$X"; done | some-tool',
+    'f() { tee "$1"; }\nf run.sh <<< "$TAINTED"\nbash run.sh',
+    'f() { eval "$1"; }\nf "$(cat <<< "$TAINTED")"',
+  ]) assert.equal(events(script).length, 1, script);
+});
+
+test('every reader in front of every program that can run text is reported', () => {
+  const readers = ['cat', 'head -1', "sed 's/a/b/'", "awk '{print}'", 'grep .', 'tr a b', 'sort', 'tac', 'jq -r .', 'tee /dev/null', 'base64 -d', 'cut -c1-9'];
+  const runners = ['bash', 'sh -s', 'sudo bash', 'python3', 'node -', 'perl', 'ruby', 'php', 'xargs -I{} sh -c "{}"', 'ssh host bash -s', 'docker exec -i box sh', 'while read -r L; do eval "$L"; done', 'some-unknown-tool'];
+  for (const reader of readers) {
+    for (const runner of runners) {
+      for (const script of [`${reader} <<< "$TAINTED" | ${runner}`, `${runner.startsWith('while') ? 'cat | ' : ''}${runner} < <(${reader} <<< "$TAINTED")`]) assert.equal(events(script).length, 1, script);
+    }
+    for (const script of [`${reader} <<< "$TAINTED" > run.sh\nbash run.sh`, `eval "$(${reader} <<< "$TAINTED")"`, `X=$(${reader} <<< "$TAINTED")\neval "$X"`]) assert.equal(events(script).length, 1, script);
+  }
 });
 
 test('text in a pipe or a process substitution is followed into what runs it', () => {

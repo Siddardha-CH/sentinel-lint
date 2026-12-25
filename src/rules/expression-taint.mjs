@@ -801,9 +801,10 @@ function fdInputUseForCommand(command, context) {
   return unknown ? strongestFdUse(context.fdInputs) : fdUse(context.fdInputs, stdinFd);
 }
 
-/** Attach the input behind `done`, `}`, `fi`, `esac` or `)` to the frame that the commands inside share. */
+/** Attach the input behind `done`, `}`, `fi`, `esac` or `)` to the frame that the commands inside share, and note where its output goes. */
 function attachFrameInputs(commands) {
   for (const command of commands) {
+    if (command.frame !== null && command.classification.frameOps.some(({ op }) => op === 'close')) command.frame.outputStays = command.pipesToNext !== true && writesPlainly(command);
     const inputs = [];
     for (const [index, item] of command.entries()) {
       const redirection = inputRedirection(command, index, item);
@@ -3418,6 +3419,56 @@ function inputRole(words, { commandName, baseName, effectiveIndex }) {
   return 'data';
 }
 
+// Files of the runner that no shell runs.
+const PLAIN_TARGETS = new Set(['/dev/null', '/dev/stderr', '/dev/stdout', '\u0000GITHUB_STEP_SUMMARY\u0000', '\u0000GITHUB_OUTPUT\u0000']);
+const LISTED_PROGRAMS = new Set(['git', 'gh', 'curl']);
+
+/** True for one plain program that reads its input as data and writes no file. */
+function onlyReads(command, functions, context) {
+  const { candidates, identityCertain, frameOps } = command.classification;
+  if (candidates.length !== 1 || identityCertain !== true || frameOps.some(({ op }) => op === 'close')) return false;
+  const [candidate] = candidates;
+  const { baseName, commandName } = candidate;
+  if (!DATA_READERS.has(baseName) && !LISTED_PROGRAMS.has(baseName)) return false;
+  if (functions.has(commandName) || context.functionNames.has(commandName)) return false;
+  const words = command.filter((item) => item.type === 'word').map((item) => item.word);
+  if (inputRole(words, candidate) !== 'data') return false;
+  return writesPlainly(command, baseName === 'tee' ? teeTargets(words, candidate.effectiveIndex) : []);
+}
+
+/** True when this command writes no file that something could run later. */
+function writesPlainly(command, targets = []) {
+  const written = command.filter((item) => item.type === 'redirection-target' && /^>/.test(item.operator)).map((item) => fileKey(item.word));
+  return [...written, ...targets.map(({ text }) => text)].every((text) => PLAIN_TARGETS.has(text) || /^&?[12-]?$/.test(text));
+}
+
+/** True when the output of the blocks around a command goes nowhere else. */
+function blocksKeepOutput(command) {
+  for (let frame = command.frame ?? null; frame !== null; frame = frame.parent ?? null) if (frame.type === 'S' || frame.outputStays !== true) return false;
+  return true;
+}
+
+/** True when this command and every one behind it in the pipe only read data. */
+function pipeOnlyReads(commands, index, context) {
+  for (let next = index; ; next += 1) {
+    if (commands[next] === undefined || !onlyReads(commands[next], context.functions, context)) return false;
+    if (commands[next].pipesToNext !== true) return true;
+  }
+}
+
+/**
+ * True when it is certain that a here-string of this command is only data: a
+ * plain program or a followed `read` gets it, and nothing behind a pipe can
+ * run it. The caller reports every other here-string.
+ */
+function hereStringIsData(commands, index, context) {
+  const command = commands[index];
+  if (command.inFunctionBody || context.functionsRunInput || context.streamIsData !== true || !blocksKeepOutput(command)) return false;
+  const closes = command.classification.frameOps.some(({ op, kind }) => op === 'close' && kind === 'done');
+  if (closes) return command.pipesToNext !== true && command.frame?.kind !== 'for' && command.frame?.kind !== 'select' && LOOPS.has(command.frame?.kind);
+  return pipeOnlyReads(commands, index, context);
+}
+
 /** True when a function of this script runs text, so that input of the function can reach it. */
 function functionsRunInput(commands, depth = 0) {
   const runs = ({ commandName, baseName }) => commandName === null || /^(?:eval|source|\.)$/.test(commandName) ||
@@ -3695,6 +3746,8 @@ function analyzeNestedShellCode(word, state, events, context, shell) {
     analysisBudget: context.analysisBudget,
     taintClearingEnabled: context.taintClearingEnabled,
     fdInputs: context.fdInputs,
+    unproven: context.unproven,
+    streamIsData: false,
     doubleBrackets: shell === null ? context.doubleBrackets : DOUBLE_BRACKET_SHELLS.has(commandBaseName(shell)),
   });
 }
@@ -3864,7 +3917,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
     if (written.count !== 1 || !fixed.has(name)) return null;
     return fixed.get(name);
   };
-  const context = { ...outerContext, isSet, fixedValue, functionsRunInput: outerContext.functionsRunInput === true || functionsRunInput(commands) };
+  const context = { ...outerContext, isSet, fixedValue, functions, functionsRunInput: outerContext.functionsRunInput === true || functionsRunInput(commands) };
   // What a subshell changed with a builtin, to be put back behind it.
   const subshells = [];
   // Descriptors that the command around this code already opened, and later the
@@ -4024,6 +4077,18 @@ function analyzeTokens(tokens, state, events, outerContext) {
       if (useRank(use) === 3 && (unsafeReader.role === 'code' || redirected)) addEvent(events, use.part, use.provenance, 'shell-input', unsafeReader.name);
     }
 
+    // Output of a substitution is certain to be data where a plain assignment
+    // stores it, a [[ ]] compares it as text, or a plain program gets it quoted.
+    const outputIsData = (part, wordIndex) => {
+      if (context.streamIsData !== true || !blocksKeepOutput(command)) return false;
+      if (classification.assignmentOnly === true) return true;
+      if (testRoles !== null) {
+        const role = testRoles.get(wordIndex);
+        return role !== 'arith-operand' && role !== 'v-operand' && (role !== 'rhs' || part.quoted !== 'unquoted');
+      }
+      return part.quoted !== 'unquoted' && pipeOnlyReads(commands, current, context);
+    };
+
     for (const [commandIndex, item] of command.entries()) {
       if (item.type === 'redirection-operator') continue;
       const word = item.word;
@@ -4032,7 +4097,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
       if (item.type === 'redirection-target') {
         for (const part of word.parts) {
           if (part.kind === 'substitution') {
-            analyzeSubstitution(part, stateWithLiveAssignments(preCommandState, visible), events, context);
+            analyzeSubstitution(part, stateWithLiveAssignments(preCommandState, visible), events, { ...context, streamIsData: false });
             const use = printedHeredocUse(part, preCommandState, context);
             if (use !== null) addEvent(events, { ...part, name: use.part.name }, use.provenance, 'redirection-target', item.operator);
             continue;
@@ -4042,7 +4107,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
           if (provenance === undefined) continue;
           if (isHereStringTarget(command, commandIndex, item)) {
             if (unsafeReader?.role === 'code') addEvent(events, part, provenance, 'shell-input', unsafeReader.name);
-            else if (unsafeReader !== undefined) addEvent(events, part, provenance, 'redirection-target', '<<<');
+            else if (!hereStringIsData(commands, current, context)) context.unproven.push({ part, provenance });
           } else addEvent(events, part, provenance, 'redirection-target', item.operator);
         }
         continue;
@@ -4051,7 +4116,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
       if (word.arithmetic === true) continue;
 
       for (const part of word.parts) {
-        if (part.kind === 'substitution') analyzeSubstitution(part, stateWithLiveAssignments(preCommandState, visible), events, context);
+        if (part.kind === 'substitution') analyzeSubstitution(part, stateWithLiveAssignments(preCommandState, visible), events, { ...context, streamIsData: outputIsData(part, wordIndex) });
         if (part.arraySubscriptStart !== null && part.arraySubscriptStart !== undefined) {
           analyzeArraySubscript(
             part.arraySubscript,
@@ -4364,6 +4429,8 @@ function analyzeShellText(text, initialState, events, options) {
     heredocsByOperator: new Map(heredocs.map((entry) => [entry.operatorStart, entry])),
     scannedHeredocs: new Set(),
     fdInputs: options.fdInputs,
+    unproven: options.unproven,
+    streamIsData: options.streamIsData !== false,
     script: text,
     doubleBrackets,
   });
@@ -4391,7 +4458,12 @@ export function analyzeShellTaint(script, initialTaint, { shell = 'bash' } = {})
   }
   const events = [];
   const diagnostics = [];
-  const analyzed = analyzeShellText(text, state, events, { baseOffset: 0, depth: 0, diagnostics, doubleBrackets: DOUBLE_BRACKET_SHELLS.has(shell) });
+  const unproven = [];
+  const analyzed = analyzeShellText(text, state, events, { baseOffset: 0, depth: 0, diagnostics, unproven, doubleBrackets: DOUBLE_BRACKET_SHELLS.has(shell) });
+  // A here-string that is not certain to be data is reported, unless a use of the same text is.
+  for (const { part, provenance } of unproven) {
+    if (!events.some((event) => event.sourceEnv === provenance.sourceEnv)) addEvent(events, part, provenance, 'redirection-target', '<<<');
+  }
   // Text behind something that never closes is read twice. Each use counts once.
   const inHeredoc = new Set(events.filter((event) => event.kind === 'shell-fed-heredoc').map((event) => event.start));
   const unread = diagnostics.some((entry) => entry.code === UNREAD_CODE);
