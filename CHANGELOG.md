@@ -4,6 +4,8 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-25
+
 ### Added
 
 - Added `agent/t3-code-auto-run-remote-script`, which reports a T3 Code `t3.json` script that runs by itself once it is imported (`runOnWorktreeCreate` or `runOnSettle` is `true`) and pipes downloaded content into a shell.
