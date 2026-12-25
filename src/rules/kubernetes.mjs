@@ -920,7 +920,8 @@ export const unsafeSysctlsRule = defineRule({
           for (const setting of settings.find(item, 'name')) {
             const node = scalarNode(setting.value);
             // A name that a Helm template fills in is not known here.
-            if (node === null || ctx.text.slice(node.start, node.end).includes('{{')) continue;
+            // An action in front of the text, as in `{{ .Values.x }}-size`, is not part of the node.
+            if (node === null || ctx.text.slice(node.start, node.end).includes('{{') || /\}\}[ \t]*$/.test(ctx.text.slice(Math.max(0, node.start - 64), node.start))) continue;
             const name = node.value;
             // All safe names have separator dots only. Kubernetes swaps dots
             // and slashes when the first separator is a slash; mixed spellings

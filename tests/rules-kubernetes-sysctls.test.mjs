@@ -112,6 +112,6 @@ test('unsafe sysctls cap findings deterministically and diagnose the cap', async
 
 test('unsafe sysctls leave out a name that a Helm template fills in', async (t) => {
   const chart = (names) => findings(t, pod(names), 'charts/app/templates/pod.yaml');
-  assert.deepEqual(await chart(['"{{ .Values.sysctl.name }}"', '{{ .Values.sysctl.name }}', 'net.ipv4.{{ .Values.key }}', "'{{ $name }}'"]), []);
+  assert.deepEqual(await chart(['"{{ .Values.sysctl.name }}"', '{{ .Values.sysctl.name }}', 'net.ipv4.{{ .Values.key }}', '{{ .Values.group }}.shmmax', "'{{ $name }}'"]), []);
   assert.deepEqual((await chart(['"{{ .Values.sysctl.name }}"', 'kernel.shmmax'])).map((f) => f.line), [7]);
 });
