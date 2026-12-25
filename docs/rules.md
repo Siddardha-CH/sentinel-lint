@@ -950,6 +950,49 @@ number, which Kubernetes rejects, and a value that a Helm template fills in. A
 port with `hostIP: 127.0.0.1` is reported too, because every process on the node
 can still reach it.
 
+## k8s/unsafe-sysctls
+
+- Severity: error
+- CWE: CWE-250
+- Files: `*.yaml` and `*.yml` under a `k8s/`, `manifests/`, `deploy/` or `charts/` directory
+
+Reports each `name` outside the Kubernetes safe sysctl set in a pod's
+`spec.securityContext.sysctls` sequence. Uses the same workload kinds and lists
+as `k8s/host-network-enabled`, including Pod, Deployment, StatefulSet, DaemonSet,
+Job and CronJob. Unsafe kernel parameters can affect node stability or weaken
+isolation between pods. Remove them or review required exceptions with the
+cluster administrator.
+
+```yaml
+kind: Pod
+spec:
+  securityContext:
+    sysctls:
+    - name: kernel.shmmax # finding
+      value: "65536"
+    - name: net.ipv4.tcp_syncookies # clean
+      value: "1"
+```
+
+The allowlist follows the [Kubernetes v1.38 documentation](https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/),
+checked 2026-12-24: `kernel.shm_rmid_forced`, `net.ipv4.ip_local_port_range`,
+`net.ipv4.tcp_syncookies`, `net.ipv4.ping_group_range`,
+`net.ipv4.ip_unprivileged_port_start`, `net.ipv4.ip_local_reserved_ports`,
+`net.ipv4.tcp_keepalive_time`, `net.ipv4.tcp_fin_timeout`,
+`net.ipv4.tcp_keepalive_intvl`, `net.ipv4.tcp_keepalive_probes`,
+`net.ipv4.tcp_rmem`, `net.ipv4.tcp_wmem`,
+`net.ipv4.tcp_slow_start_after_idle` and `net.ipv4.tcp_notsent_lowat`.
+The last two entered the safe set in Kubernetes 1.37. Slash-separated safe
+names such as `net/ipv4/tcp_syncookies` are also accepted.
+
+This is a static name allowlist check. It does not infer cluster or kernel
+versions, validate values, determine node configuration, or assess host-network
+restrictions on otherwise safe names. Container security contexts, disconnected
+mappings, comments and strings that merely describe YAML are ignored. Aliases,
+merge keys, flow mappings and scalar names use the shared YAML reader. Missing
+or non-scalar names and names that a Helm template fills in are not reported;
+findings are capped at 100 per file.
+
 ## k8s/writable-root-filesystem
 
 - Severity: warning

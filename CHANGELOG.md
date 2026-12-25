@@ -4,6 +4,10 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 
 ## [Unreleased]
 
+### Added
+
+- Added `k8s/unsafe-sysctls`, which reports a Kubernetes pod that sets a kernel parameter outside the documented safe set. Contributed by [@atirupati7](https://github.com/atirupati7) in [#143](https://github.com/draarivpatel-ui/sentinel-lint/pull/143).
+
 ## [0.10.0] - 2026-12-25
 
 ### Added
