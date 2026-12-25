@@ -1502,6 +1502,30 @@ Not covered: an algorithm name taken from a variable, as in
 `hashlib.new(algorithm, data)`, and `usedforsecurity` passed through
 `**kwargs`.
 
+## repo/python-marshal-loads
+
+Severity: `error` | CWE: CWE-502 | Applies to: `**/*.py`
+
+Flags `marshal.load(...)` and `marshal.loads(...)` in Python files with a
+`marshal` import. These functions are unsafe on untrusted or maliciously crafted
+input and can crash the interpreter. Use a data-only format such as JSON for
+untrusted input, or restrict marshal data to trusted sources.
+
+```python
+import marshal
+value = marshal.loads(raw)
+```
+
+Recognizes module aliases, direct `from marshal import load, loads` imports
+(including aliases and parenthesized imports), and star imports. A
+`from marshal import ...` statement also enables the qualified `marshal` name.
+Comments and string contents are masked; `json.loads`, `marshal.dumps` and
+unrelated objects' `load` methods are ignored.
+
+This is a static source check: imports apply across the file, without Python
+scope or reassignment tracking. Dynamic imports and indirect calls are not
+resolved, and the rule does not determine whether the input is trusted.
+
 ## supply-chain/lifecycle-script
 
 Severity: `error` | CWE: CWE-829 | OWASP: A08:2021-Software and Data Integrity Failures | Applies to: `**/package.json`

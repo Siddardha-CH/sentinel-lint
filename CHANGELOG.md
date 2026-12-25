@@ -7,6 +7,7 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 ### Added
 
 - Added `supply-chain/pip-trusted-host`, which reports pip options that turn off certificate checks for a package host. Contributed by [@atirupati7](https://github.com/atirupati7) in [#55](https://github.com/draarivpatel-ui/sentinel-lint/pull/55).
+- Added `repo/python-marshal-loads`, which reports `marshal.load` and `marshal.loads` in Python. Contributed by [@atirupati7](https://github.com/atirupati7) in [#141](https://github.com/draarivpatel-ui/sentinel-lint/pull/141).
 
 ### Fixed
 
