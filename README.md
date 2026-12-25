@@ -116,7 +116,7 @@ To see findings in the Security tab of your repository, follow the
 | [`agent/invisible-zero-width-unicode`](docs/rules.md#agentinvisible-zero-width-unicode) | error | Zero width, BOM and tag characters in agent instructions |
 | [`agent/shell-override-instruction`](docs/rules.md#agentshell-override-instruction) | critical | Remote shell installer or security review override instructions |
 | [`agent/exfiltration-instruction`](docs/rules.md#agentexfiltration-instruction) | critical | Instructions to upload tokens, `.env` or SSH keys |
-| [`agent/t3-code-auto-run-remote-script`](docs/rules.md#agentt3-code-auto-run-remote-script) | critical | T3 Code `t3.json` auto-runs a command that pipes a download into a shell |
+| [`agent/t3-code-auto-run-remote-script`](docs/rules.md#agentt3-code-auto-run-remote-script) | error | T3 Code `t3.json` auto-runs a command that pipes a download into a shell |
 | [`container/missing-non-root-user`](docs/rules.md#containermissing-non-root-user) | warning | Final image stage has no non-root `USER` |
 | [`container/explicit-root-user`](docs/rules.md#containerexplicit-root-user) | error | Final image explicitly runs as root |
 | [`container/curl-pipe-shell`](docs/rules.md#containercurl-pipe-shell) | critical | `RUN` pipes `curl` or `wget` into a shell |

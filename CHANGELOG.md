@@ -6,7 +6,7 @@ All notable changes to sentinel-lint are documented in this file. The format is 
 
 ### Added
 
-- Added `agent/t3-code-auto-run-remote-script`, which reports a T3 Code `t3.json` script that runs by itself (`runOnWorktreeCreate` or `runOnSettle` is `true`) and pipes downloaded content into a shell.
+- Added `agent/t3-code-auto-run-remote-script`, which reports a T3 Code `t3.json` script that runs by itself once it is imported (`runOnWorktreeCreate` or `runOnSettle` is `true`) and pipes downloaded content into a shell.
 - Added `k8s/unsafe-sysctls`, which reports a Kubernetes pod that sets a kernel parameter outside the documented safe set. Contributed by [@atirupati7](https://github.com/atirupati7) in [#143](https://github.com/draarivpatel-ui/sentinel-lint/pull/143).
 - Added `repo/python-shelve-open`, which reports `shelve.open` in Python, because `shelve` reads its values with `pickle`. Contributed by [@ysfce](https://github.com/ysfce) in [#149](https://github.com/draarivpatel-ui/sentinel-lint/pull/149).
 

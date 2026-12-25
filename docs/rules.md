@@ -429,7 +429,7 @@ Protective warnings that tell the reader never to run the command are ignored.
 
 ## agent/t3-code-auto-run-remote-script
 
-- Severity: critical
+- Severity: error
 - CWE: CWE-494
 - OWASP: A08:2021-Software and Data Integrity Failures
 - Files: `t3.json` at any depth
@@ -438,15 +438,16 @@ Flags a T3 Code project file (`t3.json`) whose `scripts` entry sets
 `runOnWorktreeCreate` or `runOnSettle` to the boolean `true` and whose
 `command` pipes downloaded content into a shell, such as
 `curl ... | sh`, `wget ... | bash`, `bash <(curl ...)` or
-`sh -c "curl ... | sh"`. T3 Code runs such a script by itself when a
-contributor opens the repository, so the command executes without any review
-step.
+`sh -c "curl ... | sh"`. Once a contributor has imported the scripts, T3 Code
+runs such a script by itself for each new worktree or each settled thread. The
+command then runs whatever the host returns that day, and nobody looks at it
+again.
 
 A script that only a person starts (neither flag set to `true`) is not
 reported. The string `"true"` is not the boolean `true` and stays silent, as
 do `false`, a missing flag, a non-string `command`, a `scripts` value that is
 not an array, and ordinary setup commands such as `pnpm install` or
-`curl -o file` without a shell pipe. JSONC comments are ignored. The detection
+`curl -o file` without a shell pipe. Comments and trailing commas are read as T3 Code reads them. The detection
 is the same remote-shell reader that the Dockerfile and agent instruction
 rules use.
 

@@ -1,10 +1,10 @@
 /**
  * Adapter: T3 Code project file (t3.json).
  *
- * A checked-in t3.json can declare project actions (scripts) that T3 Code runs
- * automatically when a worktree is created or a thread settles. A script whose
- * command pipes downloaded content into a shell executes whatever the network
- * returns on a contributor's machine, without that person starting anything.
+ * A checked-in t3.json can declare project actions (scripts). Once a contributor
+ * has imported them, T3 Code runs those with runOnWorktreeCreate or runOnSettle
+ * by itself, for each new worktree or each settled thread. A command that pipes
+ * downloaded content into a shell then runs whatever the network returns that day.
  */
 
 import { defineRule } from '../rule-api.mjs';
@@ -34,12 +34,12 @@ const t3CodeAutoRunRemoteScript = defineRule({
   id: 'agent/t3-code-auto-run-remote-script',
   title: 'T3 Code project file auto-runs a command that pipes downloaded content into a shell',
   category: 'agent',
-  severity: 'critical',
+  severity: 'error',
   cwe: 'CWE-494',
   owasp: [OWASP_INTEGRITY],
   docsUrl: DOCS + 'agentt3-code-auto-run-remote-script',
   rationale:
-    'A t3.json script with runOnWorktreeCreate or runOnSettle set to true runs a shell command by itself when a contributor opens the repository in T3 Code. When that command pipes curl or wget output into a shell, it executes whatever the network or a compromised host returns, with the privileges of the contributor and without any review step.',
+    'After a contributor imports the scripts of a t3.json into T3 Code, one with runOnWorktreeCreate or runOnSettle set to true runs by itself, for each new worktree or each settled thread. When its command pipes curl or wget output into a shell, it runs whatever the host returns that day, with the privileges of the contributor and without anybody looking at it again.',
   fix: 'Remove the auto-run flag or replace the command with a pinned, checksum-verified local installer that a person starts deliberately. Do not pipe network content into a shell from a checked-in project file.',
   match: isT3CodeProjectFile,
   check(ctx) {
@@ -76,7 +76,7 @@ const t3CodeAutoRunRemoteScript = defineRule({
       findings.push({
         line: commandEntry.value.line,
         column: commandEntry.value.column,
-        message: `T3 Code ${label} runs by itself (${flag} is true) and pipes downloaded content into a shell. Download a pinned artifact, verify its checksum, and run a reviewed local file instead.`,
+        message: `T3 Code ${label} runs by itself once it is imported (${flag} is true) and pipes downloaded content into a shell. Download a pinned artifact, verify its checksum, and run a reviewed local file instead.`,
       });
     }
     return findings;

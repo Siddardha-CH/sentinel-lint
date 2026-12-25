@@ -33,7 +33,7 @@ test('flags curl piped to sh with runOnWorktreeCreate', async (t) => {
   });
   const findings = byRule(result, RULE);
   assert.equal(findings.length, 1);
-  assert.equal(findings[0].severity, 'critical');
+  assert.equal(findings[0].severity, 'error');
   assert.match(findings[0].message, /runOnWorktreeCreate/);
   assert.match(findings[0].message, /Setup/);
 });
