@@ -111,6 +111,16 @@ for a shell to run, as in `echo "$NAME" | bash`, `eval "$(echo "$NAME")"` and
 `bash <(echo "$NAME")`. Text quoted with `printf %q` or `@sh` of `jq` is
 accepted there.
 
+The input of a command counts as well. A here-string such as `<<< "$NAME"` and
+text in a pipe are followed into shells, interpreters such as `python3`, `read`,
+loops, functions, files and the script of `bash -c`. A here-string is accepted
+only where it is certain to be data: for `read` and `mapfile`, whose variables are
+followed, and for programs such as `jq`, `grep` or `git commit -F -` when their
+output goes to the log, to `$GITHUB_OUTPUT`, to the job summary, into a variable
+or into a comparison in `[[ ]]`. Every other here-string is reported. Behind a
+plain pipe, as in `echo "$NAME" | tool`, a program that sentinel-lint does not
+know is not reported.
+
 In `(( ))`, `$(( ))` and `let`, bash also reads a bare `NAME` and runs a command
 in a subscript of its value. That is reported, unless a program made the value.
 
@@ -1534,6 +1544,30 @@ security purpose, pass `usedforsecurity=False` to say so.
 Not covered: an algorithm name taken from a variable, as in
 `hashlib.new(algorithm, data)`, and `usedforsecurity` passed through
 `**kwargs`.
+
+## repo/python-marshal-loads
+
+Severity: `error` | CWE: CWE-502 | Applies to: `**/*.py`
+
+Flags `marshal.load(...)` and `marshal.loads(...)` in Python files with a
+`marshal` import. These functions are unsafe on untrusted or maliciously crafted
+input and can crash the interpreter. Use a data-only format such as JSON for
+untrusted input, or restrict marshal data to trusted sources.
+
+```python
+import marshal
+value = marshal.loads(raw)
+```
+
+Recognizes module aliases, direct `from marshal import load, loads` imports
+(including aliases and parenthesized imports), and star imports. A
+`from marshal import ...` statement also enables the qualified `marshal` name.
+Comments and string contents are masked; `json.loads`, `marshal.dumps` and
+unrelated objects' `load` methods are ignored.
+
+This is a static source check: imports apply across the file, without Python
+scope or reassignment tracking. Dynamic imports and indirect calls are not
+resolved, and the rule does not determine whether the input is trusted.
 
 ## supply-chain/lifecycle-script
 
