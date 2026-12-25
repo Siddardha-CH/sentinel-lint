@@ -1416,3 +1416,11 @@ test('compose rules read a very long merge list to its end, also when many mappi
     assert.ok(performance.now() - start < 5000, form);
   }
 });
+
+test('compose rules read both services when a name is twice below services', async (t) => {
+  const safe = ['  app:', '    image: alpine:3.20'];
+  for (const lines of [[...safe, ...UNSAFE_APP], [...UNSAFE_APP, ...safe]]) {
+    const result = await composeScan(t, ['services:', ...lines].join('\n'));
+    for (const rule of MERGED_SERVICE_RULES) assert.equal(byRule(result, rule).length, 1, rule);
+  }
+});

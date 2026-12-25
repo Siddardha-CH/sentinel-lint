@@ -839,6 +839,8 @@ function servicesIn(node) {
     if (target.kind === 'seq') {
       for (const item of target.items) merged.push(item);
     } else if (target.kind === 'map') {
+      // A name that is twice in the same mapping is read twice, because tools differ in which one they take.
+      const own = [];
       for (const entry of target.entries) {
         const name = scalarNode(entry.key)?.value;
         if (name === '<<') {
@@ -846,9 +848,10 @@ function servicesIn(node) {
           continue;
         }
         if (name !== undefined && names.has(name)) continue;
-        if (name !== undefined) names.add(name);
+        if (name !== undefined) own.push(name);
         services.push(entry.value);
       }
+      for (const name of own) names.add(name);
     }
     // The first one has to be on top, together with its own merges.
     for (let index = merged.length - 1; index >= 0; index -= 1) stack.push(merged[index]);
