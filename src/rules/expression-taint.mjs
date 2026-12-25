@@ -13,6 +13,7 @@ const VARIABLE_PART = /[A-Za-z0-9_]/;
 const POSIX_SHELLS = new Set(['sh', 'bash', 'dash', 'zsh', 'ksh']);
 const ASSIGNMENT_BUILTINS = new Set(['export', 'readonly', 'declare', 'local']);
 const REDIRECTION_OPERATORS = new Set(['<', '>', '>>', '<<', '<<-', '>|', '<>', '<&']);
+const BOTH_OUTPUTS_RE = /^(?:&>>?(?![>(&])|>&(?=[ \t]*(?:"(?!\$)|[^\s\d$;&|<>()"-])))/;
 const SEPARATOR_OPERATORS = new Set(['newline', ';', ';;', '&', '&&', '||', '(', ')']);
 const RESERVED_COMMAND_PREFIXES = new Set(['then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{']);
 const COMPOUND_HEREDOC_TERMINATORS = new Set(['}', 'done', 'fi', 'esac']);
@@ -529,6 +530,14 @@ export function lexShell(input, baseOffset = 0, depth = 0, diagnostics = [], bud
     if (quote === null && wordMode === null) {
       const two = text.slice(index, index + 2);
       const three = text.slice(index, index + 3);
+      // `&> file`, `&>> file` and `>& file` write the output and the errors to one file.
+      const both = two === '&>' || two === '>&' ? BOTH_OUTPUTS_RE.exec(text.slice(index, index + 64))?.[0] : undefined;
+      if (both !== undefined) {
+        finishWord();
+        pushOperator(tokens, both === '&>>' ? '>>' : '>', baseOffset + index, baseOffset + index + both.length);
+        index += both.length;
+        continue;
+      }
       if (three === '<<-') {
         finishWord();
         pushOperator(tokens, '<<-', baseOffset + index, baseOffset + index + 3);
@@ -544,6 +553,8 @@ export function lexShell(input, baseOffset = 0, depth = 0, diagnostics = [], bud
       if (char === ';' || char === '&' || char === '|' || char === '<' || char === '>' || char === '(' || char === ')') {
         finishWord();
         pushOperator(tokens, char, baseOffset + index, baseOffset + index + 1);
+        // `>&"$X"` writes a file when X is no descriptor.
+        if (two === '>&' && /^>&[ \t]*"?\$/.test(text.slice(index, index + 64))) tokens[tokens.length - 1].unknownTarget = true;
         index += 1;
         continue;
       }
@@ -3383,7 +3394,42 @@ const DATA_READERS = new Set([
 const INTERPRETER_RE = /^(?:python[\d.]*|pypy[\d.]*|perl|ruby|node|nodejs|php|deno|bun|rscript|lua|osascript|tclsh)$/;
 const READS_INPUT = new Set(['read', 'mapfile', 'readarray', 'tee']);
 const INPUT_RUNNERS = new Set(['at', 'batch', 'crontab', 'ssh']);
+// Programs that can start a shell from the text they read.
+const INPUT_PROGRAMS = new Set(['ed', 'ex', 'gdb', 'mariadb', 'mysql', 'psql', 'sqlite3']);
 const SHELL_CARRIERS = new Set(['xargs', 'parallel', 'docker', 'podman', 'kubectl', 'chroot', 'nsenter', 'su']);
+
+/** True when a sed program can write a file or start a command, with `w`, `W` or `e`. */
+function sedProgramActs(texts) {
+  const programs = [];
+  let first = null;
+  for (let index = 0; index < texts.length; index += 1) {
+    const text = texts[index];
+    if (/^-[A-Za-z]*e$|^--expression$/.test(text)) programs.push(texts[index += 1] ?? '');
+    else if (/^-[A-Za-z]*e|^--expression=/.test(text)) programs.push(text.replace(/^-[A-Za-z]*?e|^--expression=/, ''));
+    else if (/^-[A-Za-z]*l$/.test(text)) index += 1;
+    else if (!text.startsWith('-')) first ??= text;
+  }
+  return (programs.length > 0 ? programs : [first ?? '']).some((program) => {
+    // Without the texts of s, y and the addresses, only the commands are left.
+    const commands = program
+      .replace(/(^|[;{}\s\d$/!,])([sy])([^\w\s\\])(?:\\[^]|(?!\3)[^\\])*\3(?:\\[^]|(?!\3)[^\\])*\3([^;}\n]*)/g, (match, before, name, mark, flags) => `${before};${/[ew]/i.test(flags) ? 'w' : ''};`)
+      .replace(/\/(?:\\[^]|[^/\\])*\//g, '1');
+    return /(?:^|[;{}\s\d$!,])[eEwW]/.test(commands);
+  });
+}
+
+/** What ssh does with its input: a remote shell runs it, and a plain remote program reads it. */
+function sshInputRole(texts) {
+  let index = 0;
+  while (index < texts.length && texts[index]?.startsWith('-')) index += /^-[A-Za-z]*[BbcDEeFIiJLlmOopQRSWw]$/.test(texts[index]) ? 2 : 1;
+  const remote = texts.slice(index + 1);
+  if (remote.length === 0) return 'code';
+  if (remote.includes(null)) return null;
+  const line = remote.join(' ');
+  const names = line.split(/[\s;&|(){}"'`]+/).map(commandBaseName);
+  if (names.some((name) => POSIX_SHELLS.has(name) || INTERPRETER_RE.test(name) || INPUT_RUNNERS.has(name) || /^(?:eval|source|xargs|parallel)$/.test(name))) return 'code';
+  return DATA_READERS.has(names[0]) && /^[\w\s./=:,@%+-]*$/.test(line) && !/^(?:g?awk|mawk|sed|sort|tee)$/.test(names[0]) ? 'data' : null;
+}
 
 /** What a program does with its input: 'data', 'code', or null when that is not known. */
 function inputRole(words, { commandName, baseName, effectiveIndex }) {
@@ -3407,7 +3453,10 @@ function inputRole(words, { commandName, baseName, effectiveIndex }) {
     }
     return 'code';
   }
+  if (baseName === 'ssh') return sshInputRole(texts);
   if (INPUT_RUNNERS.has(baseName)) return 'code';
+  if (INPUT_PROGRAMS.has(baseName)) return texts.some((text) => text === null || /^(?:-[A-Za-z]*[cef]|--(?:command|execute|file)\b.*)$/.test(text)) || (baseName === 'sqlite3' && texts.filter((text) => !text.startsWith('-')).length > 1) ? null : 'code';
+  if (/^g?make$/.test(baseName)) return texts.some((text, index) => /^(?:-[A-Za-z]*f|--(?:make)?file=?)(?:-|\/dev\/stdin)$/.test(text ?? '') || (/^(?:-[A-Za-z]*f|--(?:make)?file)$/.test(text ?? '') && (texts[index + 1] === '-' || INPUT_FILES.has(texts[index + 1])))) ? 'code' : null;
   if (SHELL_CARRIERS.has(baseName)) return baseName === 'su' || texts.some((text) => POSIX_SHELLS.has(commandBaseName(text)) || INTERPRETER_RE.test(commandBaseName(text) ?? '')) ? 'code' : null;
   if (baseName === 'git') return /^(?:commit|tag|notes|hash-object|interpret-trailers|stripspace|check-ignore)$/.test(texts[0] ?? '') ? 'data' : null;
   if (baseName === 'gh') return /^(?:api|issue|pr|release|gist)$/.test(texts[0] ?? '') ? 'data' : null;
@@ -3415,7 +3464,9 @@ function inputRole(words, { commandName, baseName, effectiveIndex }) {
   if (!DATA_READERS.has(baseName)) return null;
   if (/^[jy]q$/.test(baseName) && texts.some((text) => text === '-f' || text === '--from-file') && texts.some((text) => INPUT_FILES.has(text))) return null;
   // A program for awk or sed can come from the input, and it can start commands.
-  if (/^(?:[gm]?awk|sed)$/.test(baseName) && texts.some((text) => text === null || /^(?:-[A-Za-z]*f|--file)/.test(text) || (baseName !== 'sed' && /system|[|]|getline|>\s*"/.test(text)) || (baseName === 'sed' && /(?:^|[;/|\d\s])(?:e(?:$|[;\s])|w\s+\S)/.test(text)))) return null;
+  if (/^(?:[gm]?awk|sed)$/.test(baseName) && texts.some((text) => text === null || /^(?:-[A-Za-z]*f|--file)/.test(text) || (baseName !== 'sed' && /system|[|]|getline|>\s*"/.test(text)))) return null;
+  if (baseName === 'sed' && sedProgramActs(texts)) return null;
+  if (baseName === 'sort' && texts.some((text) => text === null || text.startsWith('--comp'))) return null;
   return 'data';
 }
 
@@ -3438,6 +3489,7 @@ function onlyReads(command, functions, context) {
 
 /** True when this command writes no file that something could run later. */
 function writesPlainly(command, targets = []) {
+  if (command.some((item) => item.type === 'redirection-operator' && item.token.unknownTarget === true)) return false;
   const written = command.filter((item) => item.type === 'redirection-target' && /^>/.test(item.operator)).map((item) => fileKey(item.word));
   return [...written, ...targets.map(({ text }) => text)].every((text) => PLAIN_TARGETS.has(text) || /^&?[12-]?$/.test(text));
 }
@@ -3463,7 +3515,7 @@ function pipeOnlyReads(commands, index, context) {
  */
 function hereStringIsData(commands, index, context) {
   const command = commands[index];
-  if (command.inFunctionBody || context.functionsRunInput || context.streamIsData !== true || !blocksKeepOutput(command)) return false;
+  if (command.inFunctionBody || context.functionsRunInput || context.hidesNames || context.streamIsData !== true || !blocksKeepOutput(command)) return false;
   const closes = command.classification.frameOps.some(({ op, kind }) => op === 'close' && kind === 'done');
   if (closes) return command.pipesToNext !== true && command.frame?.kind !== 'for' && command.frame?.kind !== 'select' && LOOPS.has(command.frame?.kind);
   return pipeOnlyReads(commands, index, context);
@@ -3477,6 +3529,14 @@ function functionsRunInput(commands, depth = 0) {
     command.classification.candidates.some(runs) ||
     (depth < 4 && command.some((item) => item.word?.parts.some((part) => part.kind === 'substitution' && part.arithmetic !== true && functionsRunInput(splitSimpleCommands(part.tokens), depth + 1))))
   ));
+}
+
+/** True when a name can stand for another one (`declare -n`), or `mapfile -C` runs a text. */
+function hidesNames(commands) {
+  return commands.some((command) => command.classification.candidates.some(({ commandName, effectiveIndex }) => {
+    const option = /^(?:declare|local|typeset)$/.test(commandName) ? /^-[A-Za-z]*n/ : /^(?:mapfile|readarray)$/.test(commandName) ? /^-[A-Za-z]*C/ : null;
+    return option !== null && command.filter((item) => item.type === 'word').slice(effectiveIndex + 1).some((item) => option.test(staticWordText(item.word) ?? ''));
+  }));
 }
 
 /** The attacker text behind an operand such as /dev/fd/3. */
@@ -3917,7 +3977,7 @@ function analyzeTokens(tokens, state, events, outerContext) {
     if (written.count !== 1 || !fixed.has(name)) return null;
     return fixed.get(name);
   };
-  const context = { ...outerContext, isSet, fixedValue, functions, functionsRunInput: outerContext.functionsRunInput === true || functionsRunInput(commands) };
+  const context = { ...outerContext, isSet, fixedValue, functions, functionsRunInput: outerContext.functionsRunInput === true || functionsRunInput(commands), hidesNames: outerContext.hidesNames === true || hidesNames(commands) };
   // What a subshell changed with a builtin, to be put back behind it.
   const subshells = [];
   // Descriptors that the command around this code already opened, and later the

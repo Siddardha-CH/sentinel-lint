@@ -3324,3 +3324,53 @@ test('text in a pipe or a process substitution is followed into what runs it', (
     'echo "$TAINTED" | wc -c | python3',
   ]) assert.deepEqual(events(script), [], script);
 });
+
+test('a here-string whose output goes to a file with &> or >& is reported', () => {
+  for (const script of [
+    'cat <<< "$TAINTED" &> f.sh\nbash f.sh',
+    'cat <<< "$TAINTED" &>> f.sh\nbash f.sh',
+    'cat <<< "$TAINTED" >& f.sh\nbash f.sh',
+    'cat <<< "$TAINTED" >&f.sh\nbash f.sh',
+    'cat <<< "$TAINTED" >&"$FILE"\nbash "$FILE"',
+    'if true; then cat <<< "$TAINTED"; fi &> f.sh\nbash f.sh',
+    'while read -r L; do cat; done <<< "$TAINTED" &> f.sh\nbash f.sh',
+    'echo hi &> "$TAINTED"',
+    'eval "$TAINTED" &> /dev/null',
+    'sleep 1 & eval "$TAINTED"',
+    'bash <<< "$TAINTED" &> log.txt',
+    'echo "$TAINTED" |& bash',
+    '{ echo "$TAINTED"; } 2>&1 | bash',
+  ]) assert.equal(events(script).length, 1, script);
+  for (const script of [
+    'cat <<< "$TAINTED" &> /dev/null',
+    'if grep -q x <<< "$TAINTED" &>/dev/null; then echo yes; fi',
+    'cat <<< "$TAINTED" >&2',
+    'cat <<< "$TAINTED" 2>&1',
+  ]) assert.deepEqual(events(script), [], script);
+});
+
+test('a program that can run or store its input is not a plain reader', () => {
+  for (const script of [
+    ...["w./f.sh", '1w./f.sh', '$w./f.sh', '/x/w./f.sh', 's/a/b/w f.sh', 's/a/b/;w./f.sh', 's|a|b|e', '1!e'].flatMap((program) => [`sed '${program}' <<< "$TAINTED"`, `sed -n -e '${program}' <<< "$TAINTED"`]),
+    "sed --expression='w./f.sh' <<< \"$TAINTED\"",
+    'sort --compress-program=bash <<< "$TAINTED"',
+    'while read -r L; do make -f -; done <<< "$TAINTED"',
+    'while read -r L; do ed notes.txt; done <<< "$TAINTED"',
+    'while read -r L; do psql; done <<< "$TAINTED"',
+    'read -r L <<< "$TAINTED"\ndeclare -n ref=L\neval "$ref"',
+    'read -r CALL <<< "$TAINTED"\nmapfile -C "$CALL" -c 1 -t A <<< x',
+    'ssh host "cat > f && sh f" <<< "$TAINTED"',
+    'ssh host "$COMMAND" <<< "$TAINTED"',
+    'echo "$TAINTED" | ssh -i key -p 22 host',
+    'echo "$TAINTED" | ssh host "sudo bash -s"',
+  ]) assert.equal(events(script).length, 1, script);
+  for (const script of [
+    ...['s/foo/with/', 's/foo/www/g', 's/^/  /; s/e$//', '/error here/p', '1,/^end/p', 'y/abc/wef/', 's#(a|b) w#x e#', '1d;$d'].map((program) => `sed -E '${program}' <<< "$TAINTED"`),
+    'sort -u <<< "$TAINTED"',
+    'echo "$TAINTED" | ssh host cat',
+    'echo "$TAINTED" | ssh host "wc -l"',
+    'while read -r L; do docker pull "$L"; done <<< "$TAINTED"',
+    'while read -r L; do psql -c "select 1"; done <<< "$TAINTED"',
+    'while read -r L; do make build; done <<< "$TAINTED"',
+  ]) assert.deepEqual(events(script), [], script);
+});
