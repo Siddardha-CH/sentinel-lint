@@ -733,6 +733,33 @@ profile such as `apparmor:docker-default`. A service's own `security_opt`
 overrides a merged `<<` key. Comments and other `security_opt` values stay
 clean.
 
+## container/compose-user-root
+
+- Severity: error
+- CWE: CWE-250
+- OWASP: A05:2021-Security Misconfiguration
+- Files: Compose YAML files
+
+Flags Compose services that explicitly set `user` to `root` or uid `0`,
+including `root:root`, `0:0`, `0:<gid>`, `root:<gid>`, quoted values, YAML
+aliases, `<<` merge keys and defaults such as `${APP_USER:-root}`. Only the user
+part before `:` is checked, so values like `1000:0` and `1000:root` stay clean.
+
+```yaml
+services:
+  app:
+    image: example/app:1.0.0
+    user: "1000:1000"   # clean
+    # user: root        # clean (comment)
+  admin:
+    image: example/app:1.0.0
+    user: "0:1000"      # finding
+```
+
+Set `user` to a dedicated non-root account or non-zero `uid:gid` and ensure any
+writable volumes match that account. A service's own `user` overrides a merged
+`<<` key, and `user` keys under `environment` or extension blocks stay clean.
+
 ## k8s/privileged-container
 
 - Severity: critical

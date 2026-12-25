@@ -13,7 +13,7 @@ import {
 } from '../image-ref.mjs';
 import { isDockerfile } from '../surfaces.mjs';
 import { reportFindingLimit } from './helpers.mjs';
-import { DANGEROUS_CAPABILITIES } from './kubernetes.mjs';
+import { DANGEROUS_CAPABILITIES, isZero } from './kubernetes.mjs';
 import { maskShellQuotes, remoteShellMatches } from './remote-shell.mjs';
 import { unclearRemoteShell } from './shell-safety.mjs';
 import { YAML_TRUE_WORDS, readYamlFile } from './yaml-file.mjs';
@@ -1036,6 +1036,44 @@ const composeApparmorUnconfined = defineRule({
   },
 });
 
+const MAX_USER_ROOT_FINDINGS = 100;
+
+const composeUserRoot = defineRule({
+  id: 'container/compose-user-root',
+  title: 'Compose service explicitly runs as root',
+  category: 'container',
+  severity: 'error',
+  cwe: 'CWE-250',
+  owasp: [OWASP_MISCONFIGURATION],
+  docsUrl: DOCS + 'containercompose-user-root',
+  rationale:
+    'Setting user to root or uid 0 runs the container process with full root privileges inside the container. A compromised service then has broader access to container files, mounted volumes and any granted capabilities.',
+  fix: 'Set user to a dedicated non-root account or non-zero uid:gid (for example, "1000:1000"). Ensure any writable volumes match that uid and gid.',
+  match: isComposeFile,
+  check(ctx) {
+    const yaml = readYamlFile(ctx);
+    const resolveUser = createServiceKeyResolver('user');
+    const found = new Map();
+    for (const service of composeServices(yaml)) {
+      for (const entry of resolveUser(service)) {
+        const value = composeValue(entry.value);
+        if (!isRootUserValue(value) && !isZero(scalarNode(entry.value))) continue;
+        const shown = value.length > 40 ? `${value.slice(0, 40)}...` : value;
+        found.set(
+          entry,
+          `This Compose service sets user to "${shown}", running the container process as root. Use a dedicated non-root account or non-zero uid:gid instead.`,
+        );
+      }
+    }
+    const entries = [...found].sort(([a], [b]) => a.key.start - b.key.start);
+    if (entries.length > MAX_USER_ROOT_FINDINGS) {
+      reportFindingLimit(ctx, MAX_USER_ROOT_FINDINGS);
+      entries.length = MAX_USER_ROOT_FINDINGS;
+    }
+    return entries.map(([entry, message]) => ({ ...yaml.position(entry.key.start), message }));
+  },
+});
+
 export const containerRules = Object.freeze([
   missingNonRootUser,
   explicitRootUser,
@@ -1048,4 +1086,5 @@ export const containerRules = Object.freeze([
   composeCapAddDangerous,
   composePidIpcHost,
   composeApparmorUnconfined,
+  composeUserRoot,
 ]);
