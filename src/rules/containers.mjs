@@ -838,7 +838,8 @@ function servicesIn(node) {
       const name = scalarNode(entry.key)?.value;
       if (name === '<<') {
         const value = resolveNode(entry.value);
-        merged.push(...(value?.kind === 'seq' ? value.items : [entry.value]));
+        // One by one, because a spread into push fails on a very long list.
+        for (const target of value?.kind === 'seq' ? value.items : [entry.value]) merged.push(target);
         continue;
       }
       if (name !== undefined && names.has(name)) continue;

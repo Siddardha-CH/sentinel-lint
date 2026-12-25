@@ -1393,3 +1393,12 @@ test('compose rules report a service merged twice once and stop at a mapping mer
     assert.equal(byRule(loop, rule).length, 1, `loop ${rule}`);
   }
 });
+
+test('compose rules read a very long merge list below services', async (t) => {
+  const result = await composeScan(
+    t,
+    ['x-base: &base', ...UNSAFE_APP, 'services:', `  <<: [${'*base,'.repeat(150_000)}*base]`].join('\n'),
+  );
+  assert.deepEqual(result.diagnostics, []);
+  for (const rule of MERGED_SERVICE_RULES) assert.equal(byRule(result, rule).length, 1, rule);
+});
