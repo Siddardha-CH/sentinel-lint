@@ -1569,6 +1569,30 @@ This is a static source check: imports apply across the file, without Python
 scope or reassignment tracking. Dynamic imports and indirect calls are not
 resolved, and the rule does not determine whether the input is trusted.
 
+## repo/python-shelve-open
+
+Severity: `error` | CWE: CWE-502 | Applies to: `**/*.py`
+
+Flags `shelve.open(...)` in Python files with a `shelve` import. `shelve` stores
+its values with `pickle`, so reading a value from a database file that someone
+else prepared can run arbitrary code. Use `sqlite3` or a JSON file for data that
+can come from outside, and only open shelve files that the program wrote itself.
+
+```python
+import shelve
+db = shelve.open(uploaded_path)
+```
+
+Recognizes module aliases, direct `from shelve import open` imports (including
+aliases and parenthesized imports), and star imports. Comments and string
+contents are masked. The built-in `open(...)`, a local function named `open` and
+other objects' `open` methods are ignored unless `open` comes from `shelve`.
+
+This is a static source check: imports apply across the file, without Python
+scope or reassignment tracking. Direct use of `shelve.Shelf` and
+`shelve.DbfilenameShelf` is not covered, and the rule does not determine whether
+the file is trusted.
+
 ## supply-chain/lifecycle-script
 
 Severity: `error` | CWE: CWE-829 | OWASP: A08:2021-Software and Data Integrity Failures | Applies to: `**/package.json`
